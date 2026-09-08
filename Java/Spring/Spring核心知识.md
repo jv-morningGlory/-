@@ -2,113 +2,79 @@
 
 ## 一、Spring 与 Spring Boot 概述
 
-| 概念 | 说明 |
-|------|------|
-| **Spring** | 开源框架，提供 IOC/AOP 等基础能力 |
-| **框架** | 可复用的设计和架构，提供基础结构、标准、约定来帮助快速构建应用 |
-| **Spring Boot** | 对 Spring 的扩展增强，"约定优于配置"，通过自动配置、内嵌服务器、Starter 简化开发 |
-| **约定优于配置** | 系统设定默认值，开发者仅在偏离约定时才需显式配置 |
+### 面试官：「Spring 和 Spring Boot 啥区别？」
 
-> **Web 服务器** vs **HTTP 客户端**：服务器 = 餐厅（接收请求提供服务，如 Tomcat），客户端 = 外卖员（发送请求调用其他服务，如 Feign）。
+> Spring 是基础框架，核心是 IoC 和 AOP，帮你管对象、做横切。
+> Spring Boot 是在 Spring 上面的脚手架，约定优于配置，靠自动配置、Starter、内嵌 Tomcat，把原来一堆 XML、外部容器都省了。
+> 一句话：Spring 提供能力，Boot 帮你把能力用起来。
+
+### 面试官：「那约定优于配置是啥意思？举个例子。」
+
+> 框架先给默认值，你按它的规矩走就不用配；只有偏离约定才写配置。
+> 比如 `application.yml` 不写 `server.port`，默认就是 8080；包名放启动类下面，它就自动扫 Bean。你非要改端口、改扫描路径，再显式配。
+
+到这儿停。不要展开 AutoConfiguration 源码，除非他追问。
+
+### 面试官：「为什么现在都用 Boot，不用纯 Spring 了？」
+
+抓三个点，别讲故事：
+
+> 1. 内嵌 Tomcat，`java -jar` 就能跑，不用再打 war 丢到外部容器。
+> 2. Starter 把依赖版本打包好，引入一个就能用。
+> 3. 自动配置：classpath 里有什么，就配什么，不用自己写一堆 Bean。
+
+### 面试官：「Tomcat 和 Feign / RestTemplate 有什么区别？」
+
+> Tomcat 是 Web 服务器，等人来请求，你提供服务。
+> Feign 是 HTTP 客户端，你主动去调别人。
+> 一个收单，一个下单。
 
 ---
 
 ## 二、Spring AOP
 
-### 2.1 核心概念
+### 面试官：「AOP 是干什么的？项目里用过吗？」
 
-| 概念 | 说明 |
-|------|------|
-| **Advice（通知）** | 切面在特定连接点执行的动作 |
-| **Join Point（连接点）** | 程序中所有可能被拦截的点（方法调用、异常抛出等） |
-| **Pointcut（切点）** | 通过表达式筛选出的实际要拦截的连接点 |
-| **Aspect（切面）** | 包含 Pointcut 和 Advice 的模块化单元 |
+> 把横切逻辑从业务里抽出来，统一织进去。日志、权限、事务，不用每个方法写一遍。
+> 业务方法只干业务，这些事交给切面。
 
-### 2.2 五种通知类型
+### 面试官：「切面、切点、通知、连接点分别是啥？」
 
+> 连接点是全集：所有能被拦的点，Spring 里主要是方法调用。
+> 切点是筛选：用表达式把真正要拦的点挑出来。
+> 通知是动作：拦到之后干什么，比如打日志、开事务。
+> 切面是组合：切点 + 通知，打包成一个模块。
 
+### 面试官：「五种通知，执行顺序是怎样的？」
 
-```mermaid
-flowchart TB
-    subgraph L1["第①层：前置处理"]
-        direction LR
-        A1["① @Around（前）"] --> A2["② @Before"]
-    end
+> `@Around` 前 → `@Before` → 目标方法 → `@AfterReturning` 或 `@AfterThrowing` → `@After` → `@Around` 后。
+> `@After` 类似 finally，成功失败都走，而且在 Returning / Throwing 之后。
+> `@Around` 能改返回值，甚至不调目标方法；其他通知做不到。
 
-    L1 --> L2
-
-    subgraph L2["第②层：目标方法"]
-        direction LR
-        B1{"③ 目标方法执行"}
-    end
-
-    L2 -- "成功" --> L3a
-    L2 -- "异常" --> L3b
-
-    subgraph L3a["第③层：正常返回"]
-        direction LR
-        C1["④ @AfterReturning"]
-    end
-
-    subgraph L3b["第③层：异常返回"]
-        direction LR
-        C2["④ @AfterThrowing"]
-    end
-
-    L3a --> L4
-    L3b --> L4
-
-    subgraph L4["第④层：最终处理"]
-        direction LR
-        D1["⑤ @After（始终执行）"] --> D2["⑥ @Around（后）"]
-    end
-
-    L4 --> L5
-
-    subgraph L5["第⑤层：返回"]
-        direction LR
-        E1["返回结果"]
-    end
-
-    style B1 fill:#ff9800,color:#fff
-    style D1 fill:#e3f2fd
-    style E1 fill:#4caf50,color:#fff
-```
-
-> 关键点：`@After` 在 `@AfterReturning` / `@AfterThrowing` 之后执行，类似于 finally 语义。`@Around` 可以修改返回值甚至不调用目标方法，其他通知不能。
-
-### 2.3 完整示例
+### 面试官：「项目里一个切面怎么写？」
 
 ```java
 @Aspect
 @Component
 public class LogAspect {
 
-    Logger logger = LoggerFactory.getLogger(LogAspect.class);
-
-    @Pointcut("execution(public * com.example.aspect.service.impl..*.*(..))")
-    public void servicePointCut() {
-    }
+    @Pointcut("execution(public * com.example.service.impl..*.*(..))")
+    public void servicePointCut() {}
 
     @Before("servicePointCut()")
-    public void logBeforeService(JoinPoint joinPoint) {
-        Signature signature = joinPoint.getSignature();
-        logger.info("请求方法名称类: {}", signature.getDeclaringTypeName());
-        logger.info("请求方法名: {}", signature.getName());
-        logger.info("请求参数：{}", joinPoint.getArgs());
+    public void logBefore(JoinPoint joinPoint) {
+        logger.info("方法: {}, 参数: {}", joinPoint.getSignature().getName(), joinPoint.getArgs());
     }
 
-    @After(value = "servicePointCut()")
-    public void afterService(JoinPoint joinPoint) {
-    }
-
-    @AfterReturning(returning = "object", pointcut = "servicePointCut()")
-    public Object afterReturnService(Object object) {
-        logger.info("返回参数：{}", object);
-        return object;
+    @AfterReturning(pointcut = "servicePointCut()", returning = "result")
+    public void logAfter(Object result) {
+        logger.info("返回: {}", result);
     }
 }
 ```
+
+> `@Aspect` + `@Component` 让 Spring 扫到；`@Pointcut` 圈范围；通知注解挂动作。
+> 上面这个是**运行日志**（排错）。业务追责用的**审计日志**写法不同：注解按需打在 Controller，切面异步落库。详见 [审计日志](架构/审计日志.md)。
 
 ---
 
