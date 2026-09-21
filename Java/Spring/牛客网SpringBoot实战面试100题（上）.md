@@ -1,85 +1,44 @@
 # 牛客网 Spring Boot 实战面试 100 题（上）
 
-> 来源：牛客网面经 + 大厂高频真题 + 场景设计题
-> 说明：本题库偏向**实战与场景**，每题均为真实面试出现过的题目
-> 本篇涵盖：第 1-29 题（基础原理、自动配置、IoC 容器）
 
 ---
 
 ## 一、Spring Boot 基础与核心原理（13 题）
 
-### 1. Spring Boot 相比传统 Spring 框架做了什么改进？为什么现在大家都在用？
+### 1. spring、springboot区别
 
-> **一句话总结：** Spring 是"提供能力"的基础框架（IoC/AOP），Spring Boot 是"帮你把 Spring 用起来"的脚手架。
->
-> **第一，内嵌 Tomcat**，开箱即用，无需部署外部容器。
->
-> **第二，Starter 机制**，一键集成，把某个功能的 Maven 依赖统一管理好。
->
-> **第三，约定优于配置**，Spring Boot 对很多组件都有默认配置，当用户偏离这些默认值时，再添加自己的配置即可。
+spring是一个框架，特点是ioc和aop
+springboot 是在对spring封装的一个脚手架，目的是简化开发人员的使用，特点是：内置tomcat容器，starter， 约定优于配置，自动装配。
+
+Starter：一站式引入依赖和版本
+约定优于配置：给默认端口、默认扫描、默认配置文件
+自动装配：看 classpath 和配置，按条件创建 Bean
+内置 Tomcat：把 Web 容器嵌进 jar，不用外挂服务器
+
+
 
 ### 2. `@SpringBootApplication` 注解内部由哪几个注解构成？各自负责什么？
 
-> **① `@SpringBootConfiguration`** — 本质就是 `@Configuration`，标记当前类是 Spring 的配置类，会被注册到 IoC 容器中。
->
-> **② `@EnableAutoConfiguration`** —`META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 文件中读取所有候选的自动配置类 ，然后按需加载默认配置 。
->
-> **③ `@ComponentScan`** —  扫描指定包下`@Component`、`@Service`、`@Repository`、`@Controller` 等注解的类，将它们注册为 Bean。
->
-> > **追问预警：** "那我想扫描别的包怎么办？" → 用 `@SpringBootApplication(scanBasePackages = "com.xxx")` 或在启动类上额外加 `@ComponentScan("com.xxx")` 指定扫描路径。
+configuration：  将类注册成一个 bean
+enableautoconfiguration： 开启自动装配（看 classpath 和配置，按条件创建 Bean）
+compantscan： 需要扫描那些包
+
+
+
 
 ### 4. Spring Boot 的启动流程是怎样的？`SpringApplication.run()` 内部做了哪些关键步骤？
 
-> 一句话概括：**推断应用类型 → 加载扩展 → 准备环境 → 创建容器 → `refresh()`（自动配置生效 + Bean 实例化）→ 回调 Runner。**
 
-| 步骤 | 干了啥 | 一句话理解 |
-|---|---|---|
-| **① 推断应用类型** | 看 classpath 有没有 Tomcat / Reactive 相关类，判断是 Servlet Web、Reactive Web 还是普通应用 | 决定后面建哪种容器 |
-| **② 加载扩展** | 通过 `spring.factories` 反射加载三类钩子：`ApplicationContextInitializer`、`ApplicationListener`、`SpringApplicationRunListener` | 开工前把"插手点"备好（个人开发基本用不到，**测试**和 **Nacos/Apollo** 等第三方框架才用） |
-| **③ 准备环境** | 建一个 `Environment` 配置池，把命令行参数、JVM 参数(`-D`)、系统环境变量、`application.yml` 全收集进去 | 把"配置池"灌满，后续 Bean 取配置才有得取 |
-| **④ 创建容器** | 按应用类型 `new` 出对应的 `ApplicationContext` | 造一个空容器 |
-| **⑤ `refresh()`（最核心）** | 加载 BeanDefinition → 自动配置生效（读 `AutoConfiguration.imports`）→ 实例化 Bean → 依赖注入 → 生命周期回调，并启动内嵌 Tomcat | Spring 的灵魂，真正"造 Bean"的地方 |
-| **⑥ 回调 Runner** | 容器就绪后执行 `ApplicationRunner` / `CommandLineRunner` | 给开发者"启动完了干点活"的入口（如预热缓存） |
+推断类型： 判断springboot项目（普通。响应式，servlet web）
+加载扩展： 使用spi的思想，加载spring.factory下的类 （有很多的扩展类都是这个时候被加载的）
+准备环境： 准备一个 enviroment ，把所有的参数都收集起来（命令行、系统、yml、jvm）
+创建容器： 创建一个空的容器
+refresh： 实例化bean，注册到容器中
+回调runner：   applicationrunner  commandLineRunner  ，给开发者预留的 插槽，比如缓存预热
 
-> **记忆重点：** ①②③④ 都是**搭台**，**⑤ `refresh()` 才是唱戏** —— Bean 创建、注入、自动配置全在这一步。外面包的那圈是 Spring Boot 加的壳，`refresh()` 是 Spring 本身的灵魂。
 
-### 6. `CommandLineRunner` 和 `ApplicationRunner` 的区别是什么？你在项目中用过吗？
 
-> **相同点：** 执行时机一样。
->
-> **区别：参数类型不同。** 假设命令行为 `java -jar app.jar --name=张三 hello 123`：
->
-> | | CommandLineRunner | ApplicationRunner |
-> |---|---|---|
-> | **收到的参数** | `String... args`（原始字符串数组） | `ApplicationArguments`（已解析好的对象） |
-> | **实际拿到什么** | `["--name=张三", "hello", "123"]` | 选项参数和非选项参数已分好 |
-> | **取 `--name` 的值** | 自己截字符串：`args[0].split("=")[1]` | 直接调：`args.getOptionValues("name")` → `["张三"]` |
-> | **取非 `--` 参数** | 自己判断哪些没 `--` 前缀 | 直接调：`args.getNonOptionArgs()` → `["hello", "123"]` |
->
-> ```java
-> // CommandLineRunner —— 不关心参数，启动后跑一段逻辑
-> @Component
-> public class CacheWarmRunner implements CommandLineRunner {
->     @Override
->     public void run(String... args) throws Exception {
->         cacheManager.preload(); // 预热缓存
->     }
-> }
->
-> // ApplicationRunner —— 需要用命令行参数
-> @Component
-> public class StartupCheckRunner implements ApplicationRunner {
->     @Override
->     public void run(ApplicationArguments args) throws Exception {
->         if (args.containsOption("env")) {
->             String env = args.getOptionValues("env").get(0);
->             if ("prod".equals(env)) healthChecker.checkAll();
->         }
->     }
-> }
->
 
-> ```
 
 ### 7. Spring Boot 有几种注入 Bean 的方式？各有什么优缺点？
 
@@ -117,15 +76,7 @@
 > }
 > ```
 >
-> | | 构造器注入 | Setter 注入 | 字段注入 |
-> |---|---|---|---|
-> | **能否 `final`** | ✅ 可以，保证不可变 | ❌ 不行 | ❌ 不行 |
-> | **空指针安全** | ✅ 创建完就有值 | ⚠️ 可能没调 setter | ⚠️ 可能没注入 |
-> | **循环依赖** | ❌ 直接报错（好事，早暴露问题） | ✅ 能解决 | ✅ 能解决 |
-> | **可测试性** | ✅ new 时直接传 mock | ✅ 调 setter 传 mock | ❌ 要用反射才能测 |
-> | **Spring 推荐** | ✅ 官方推荐 | 可选依赖时用 | 不推荐 |
->
-> **结论：构造器注入是首选**——不可变（`final`）、不空、好单元测试、循环依赖早发现。字段注入最简单但问题最多：不能 `final`、不好测试、隐藏依赖关系。
+
 
 ### 8. Spring Boot 中 `@ConfigurationProperties` 和 `@Value` 的区别是什么？什么时候用哪个？
 
@@ -154,17 +105,7 @@
 > }
 > ```
 >
-> | | `@Value` | `@ConfigurationProperties` |
-> |---|---|---|
-> | **绑定方式** | 一个字段一个注解 | 按 prefix 批量绑定 |
-> | **松散绑定** | ❌ 必须精确匹配 key | ✅ `redis-host` 能绑定到 `redisHost` |
-> | **SpEL 表达式** | ✅ 支持 `#{@beanName.method()}` | ❌ 不支持 |
-> | **配置校验** | ❌ 不支持 | ✅ 配合 `@Validated` + JSR 303 校验 |
-> | **动态刷新** | ❌ 启动后改了不生效 | ✅ 配合 `@RefreshScope` 可动态刷新 |
-> | **复杂对象** | ❌ List、Map 写法很丑 | ✅ 直接绑定嵌套对象 |
-> | **适合场景** | 取 1-2 个零散值 | 一组相关配置统一管理 |
->
-> **怎么选：零散取值用 `@Value`，批量绑定用 `@ConfigurationProperties`。** Spring Boot 官方 Starter 用的全是 `@ConfigurationProperties`（如 `RedisProperties`、`DataSourceProperties`），因为支持松散绑定和校验，更规范。
+
 
 ### 9. Spring Boot 支持哪些配置文件格式？`.properties` 和 `.yml` 加载优先级是怎样的？
 
@@ -190,8 +131,6 @@
 >   profiles:
 >     active: dev
 > ```
->
-> 启动时也可以覆盖：`java -jar app.jar --spring.profiles.active=prod`
 >
 > ---
 >

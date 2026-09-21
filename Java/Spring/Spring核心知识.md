@@ -170,6 +170,29 @@ public class AService {
 2. **自动配置**：扫描 classpath 下 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`（2.7+）中的配置类
 3. **条件注解**：控制配置生效时机
 
+### 6.2.1 为什么 autoconfigure 和 starter 要拆成两个模块
+
+> autoconfigure 根据 classpath 决定配什么 Bean；starter 负责把默认那套 jar 放上去。用户换 jar，就是在改默认约定。
+
+| 模块 | 有没有代码 | 干什么 |
+|------|-----------|--------|
+| **autoconfigure** | 有 | 写自动配置：看见 classpath 里有什么类，就配什么 Bean |
+| **starter** | 通常没有 | 只是依赖聚合：把 autoconfigure + 默认实现 jar 一次拉齐 |
+
+**为什么不合成一个？**
+
+autoconfigure 用 `@ConditionalOnClass` 判断「有没有这个类」，它自己不把实现 jar 写死。starter 才决定默认引入哪个实现。
+
+以 `spring-boot-starter-web` 为例：
+
+- autoconfigure 里准备了 Tomcat / Jetty / Undertow 多套条件配置
+- `starter-web` 默认引入 Tomcat
+- 用户排除 Tomcat、改引 Jetty，Jetty 那套自动配置就会生效，autoconfigure 不用改
+
+一个 autoconfigure 还可以对应多个 starter（比如短信：阿里云 starter、腾讯云 starter，自动配置只写一份）。
+
+> 功能简单、只有一种实现时，官方也允许合成一个 `xxx-spring-boot-starter`，不必硬拆。
+
 ### 6.3 条件注解
 
 | 注解 | 生效条件 |
