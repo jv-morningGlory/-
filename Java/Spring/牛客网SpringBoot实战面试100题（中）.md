@@ -2,339 +2,256 @@
 
 ---
 
-## 四、AOP 面向切面编程（5 题）
+## 四、AOP 面向切面编程
 
-### 30. AOP 的实现原理是什么？
+### AOP 是什么？
 
-**实现原理：**
+把散落在很多类里的同一类逻辑收成一个模块，例如事务、审计日志。业务方法只留自己的流程。Spring 在运行时把这段逻辑织到匹配的方法上，做法是给 Bean 包一层代理。
 
-Spring AOP 基于**动态代理**。
 
-#### 代理生成的完整时机（结合 Bean 生命周期 + 三级缓存）
 
-> **正常情况**下，代理在 Bean 初始化之后生成；如果存在**循环依赖**，代理会**提前**生成。下面这张图把创建 Bean 的完整源码流程（`doCreateBean`）和依赖注入、代理生成都串起来：
+### 什么是动态代理？
 
-```
-doGetBean("A")
-  │
-  ├─ getSingleton("A")          // ① 查一二三级缓存
-  │     一级(成品) → 二级(早期) → 三级(工厂)
-  │     命中直接返回；没命中 → 继续 createBean
-  │
-  └─ createBean("A")
-        │
-        └─ doCreateBean("A")
-              │
-              ├─ createBeanInstance()        ②【实例化】反射调构造方法 → 半成品对象
-              │
-              ├─ addSingletonFactory("A", ObjectFactory)
-              │     ③ 把"工厂"丢进【第三级缓存】← 循环依赖时代理从这里提前出来
-              │        (注意：此刻还没生成代理，只是登记了能生成代理的能力)
-              │
-              ├─ populateBean()              ④【依赖注入 / 属性注入】@Autowired 在这
-              │     │
-              │     └─ 注入 B → 又触发 doGetBean("B") → B 也走到这一步注入 A
-              │           │
-              │           └─ B 要 A，查缓存：一二三级都没有成品 → 命中三级工厂
-              │                 ─────────────────────────────────────────
-              │                 getEarlyBeanReference("A")  ★ 提前生成 A 的代理
-              │                 把 A 的代理放进【第二级缓存】返回给 B
-              │                 ─────────────────────────────────────────
-              │                 (仅当 A 存在循环依赖，才会走这条提前路径)
-              │
-              └─ initializeBean()            ⑤【初始化】（此时 Bean 还在"裸"状态）
-                    │
-                    ├─ invokeAwareMethods()         BeanNameAware/BeanFactoryAware...
-                    │
-                    ├─ applyBeanPostProcessors
-                    │     └─ BeforeInitialization   @PostConstruct 在这(CommonAnnotationBP)
-                    │
-                    ├─ invokeInitMethods()          afterPropertiesSet + init-method
-                    │
-                    └─ applyBeanPostProcessors
-                          └─ AfterInitialization
-                                └─ AbstractAutoProxyCreator
-                                     .postProcessAfterInitialization()
-                                        → wrapIfNecessary() → createProxy()
-                                        ★★★ 正常情况下，代理在这里生成 ★★★
+运行时多生成一个对象，对外和目标是同一套方法。调用先进入这个对象，它先执行额外逻辑，再调用目标的原方法。JDK 动态代理生成的是实现同一接口的新类；CGLIB 生成的是目标类的子类。
+
+### 为什么用动态代理实现 AOP 最契合？
+
+Spring AOP 的连接点只有方法执行。动态代理正好接住这次调用，在进原方法前后插入通知，目标类不用改，织入发生在运行时。容器里拿到的就是代理，所以注入出去的 Bean 自带这些逻辑。要拦字段、构造方法，或者容器外面 `new` 出来的对象，代理够不到，那种用 AspectJ 的编译期或加载期织入。
+
+### Spring Boot 默认用哪种动态代理？
+
+CGLIB。`spring.aop.proxy-target-class` 缺省是 `true`，类有没有接口都生成子类代理。改成 `false` 才回到 Spring 原来的规则：有接口用 JDK 动态代理，没有接口用 CGLIB。
+
+### 怎么用一段简易代码看出 Spring AOP 在做什么？
+
+下面这段就是缩小后的 Spring AOP：代理接住调用，通知包住 `method.invoke`。Spring 只是把通知换成拦截器链，Boot 默认用 CGLIB 子类来接住调用，结构一样。
+
+```java
+class LogHandler implements InvocationHandler {
+    private final Object target;
+
+    LogHandler(Object target) { this.target = target; }
+
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        System.out.println("before");
+        try {
+            Object result = method.invoke(target, args);
+            System.out.println("after returning");
+            return result;
+        } catch (InvocationTargetException e) {
+            System.out.println("after throwing");
+            throw e.getCause();
+        } finally {
+            System.out.println("after");
+        }
+    }
+}
+
+OrderService service = (OrderService) Proxy.newProxyInstance(
+        OrderService.class.getClassLoader(),
+        new Class[]{OrderService.class},
+        new LogHandler(new OrderServiceImpl()));
 ```
 
-> **一个 Bean 变成代理的时机不确定，有两种可能：**
-> - 如果它在**属性注入阶段被循环依赖地需要**了 → 提前在 `getEarlyBeanReference()` 变成代理；
-> - 否则 → 在初始化之后、`BeanPostProcessor` 的 `after` 方法里变成代理。
+调用 `service.save()` 时，打印顺序是 before → 原方法 → after returning → after。原方法抛异常时，after returning 不会打印，变成 after throwing，`finally` 里的 after 仍然执行。
 
----
+### 连接点、切点、切面是什么意思？
 
+- 连接点：程序执行中的一个位置。Spring AOP 里就是一次方法执行。
+- 切点：从这些方法里挑出要拦截的哪些，写的是 AspectJ 表达式，最常用 `execution` 和 `@annotation`。
+- 通知：拦到之后做什么。`@Before`、`@After`、`@AfterReturning`、`@AfterThrowing`、`@Around`。
+- 切面：切点加上通知，对应一个 `@Aspect` 类。事务就是一个切面。
 
+### `@Before`、`@After`、`@AfterReturning`、`@AfterThrowing`、`@Around` 的执行顺序是怎样的？
 
-### 31. `@Before`、`@After`、`@AfterReturning`、`@AfterThrowing`、`@Around` 的执行顺序是怎样的？
+同一个切面里，优先级从高到低是 `@Around`、`@Before`、`@After`、`@AfterReturning`、`@AfterThrowing`。`@After` 是 finally，所以实际跑在另两个后置通知后面。
 
-**正常流程：**
+正常返回：Around 前 → Before → 目标方法 → AfterReturning → After → Around 后。
 
-```
-@Around（前半段）
-  → @Before
-    → 目标方法执行
-  → @AfterReturning
-  → @After
-@Around（后半段）
-```
+抛异常：Around 前 → Before → 目标方法 → AfterThrowing → After，异常再抛回 Around。
 
-**异常流程：**
+`@Around` 不调用 `proceed()`，目标方法和其余通知都不执行。`@AfterThrowing` 只接收目标方法抛出的异常。多个切面用 `@Order`，值越小越先进入、越后出来。同一个切面里两个同类型通知，顺序不确定。
 
-```
-@Around（前半段）
-  → @Before
-    → 目标方法抛异常
-  → @AfterThrowing
-  → @After
-@Around（后半段，catch 异常后不再继续）
-```
+### 用 AOP 做审计日志要考虑什么？
 
-> `@After` 类似 finally，无论正常还是异常都会执行。`@AfterReturning` 和 `@AfterThrowing` 二选一，不会同时触发。`@Around` 最外层，可以决定是否调用目标方法。
-### 32. 你在项目中用 AOP 做过哪些事？具体怎么实现的？
+记的是谁、在什么时间、对哪条业务数据、做了什么、成功还是失败。排错日志和接口访问流水不要放进来。
 
-> 回答框架：做了什么 → 为什么用 AOP → 怎么做的（4 步）
-
-**我做过的两个场景：枚举翻译、用户数据脱敏。**
+- 只在需要追责的方法上打注解，用 `@annotation` 去切。`execution` 把所有接口切进去，噪音很大。
+- 用 `@Around`。`proceed()` 之后成功和失败都记，异常必须再抛出去。
+- 日志和业务事务分开。异步写，或者用 `REQUIRES_NEW`。主业务回滚时审计要留下；写日志失败不要把业务打失败。
+- 用户、IP、traceId 在请求线程上先取出来，再丢到异步线程。
+- 改前改后的值切面看不到，业务方法放进 `ThreadLocal`，切面读完清掉。
+- 密码、手机号脱敏。文件和大报文不记。
+- 同类 `this.xxx()`、`private`、`final` 方法拦不到，这些操作不会留下审计。
 
 
-
-
-### 33. AOP 的自调用问题是什么？为什么同一个类里调用 `@Transactional` 方法不走代理？怎么解决？
-
-**原因**：代理对象和目标对象是两个不同的对象。代理确实重写了所有方法，但方法内部的 `this` 指向的是**目标对象**，不是代理对象，所以 `this.methodB()` 绕过了代理。
-
-
-
-**调用链对比：**
-
-```
-外部调 methodA()：
-  Controller → Proxy.methodA()（事务生效）
-                → target.methodA()
-                    → this.methodB()  ← this 是 target，不是 Proxy
-                    → target.methodB()（没有经过 Proxy，事务不生效）
-
-外部直接调 methodB()：
-  Controller → Proxy.methodB()（事务生效）✅
-```
-
+## 五、Spring 事务管理（4 题）
 
 ### 35. Spring 的事务传播机制有哪几种？`REQUIRED`、`REQUIRES_NEW`、`NESTED` 有什么区别？你在项目中怎么选的？
 
-**7 种传播行为一览：**
+> 7 种。默认 `REQUIRED`。面试真正要分开的是 `REQUIRED`、`REQUIRES_NEW`、`NESTED`。
 
-| 传播行为 | 有事务时 | 没事务时 | 用途 |
-|---------|---------|---------|------|
-| **REQUIRED**（默认） | 加入当前事务 | 新建一个 | 大多数场景的默认选择 |
-| **SUPPORTS** | 加入当前事务 | 非事务执行 | 查询方法 |
-| **MANDATORY** | 加入当前事务 | 抛异常 | 强制要求在事务中调用 |
-| **REQUIRES_NEW** | 挂起当前事务，新建一个 | 新建一个 | 独立事务，不受外层回滚影响 |
-| **NOT_SUPPORTED** | 挂起当前事务，非事务执行 | 非事务执行 | 不需要事务的操作 |
-| **NEVER** | 抛异常 | 非事务执行 | 强制要求不在事务中调用 |
-| **NESTED** | 在当前事务中创建保存点（Savepoint） | 新建一个 | 嵌套事务，内层可独立回滚 |
+| 传播行为 | 外层有事务 | 外层没有 |
+|----------|------------|----------|
+| `REQUIRED`（默认） | 加入 | 新建 |
+| `REQUIRES_NEW` | 挂起外层，另开独立事务 | 新建 |
+| `NESTED` | 同一事务里打保存点 | 新建 |
+| `SUPPORTS` | 加入 | 非事务执行 |
+| `NOT_SUPPORTED` | 挂起外层，非事务执行 | 非事务执行 |
+| `MANDATORY` | 加入 | 直接抛异常 |
+| `NEVER` | 直接抛异常 | 非事务执行 |
 
+三者怎么区分：
 
+| | `REQUIRED` | `REQUIRES_NEW` | `NESTED` |
+|--|------------|----------------|----------|
+| 关系 | 同一个事务 | 两个物理事务 | 同一个事务 + Savepoint |
+| 连接 | 复用 1 个 | 占 2 个 | 复用 1 个 |
+| 内层失败，外层 catch | 外层也提交不了，`UnexpectedRollbackException` | 只回滚内层，外层还能提交 | 回到保存点，外层可以继续 |
+| 外层最后回滚 | 内层一起没 | 内层已提交的撤不回 | 内层也一起没 |
 
+我怎么选：
+
+- 下单、扣库存、写订单：`REQUIRED`，要同生共死
+- 操作日志：`REQUIRES_NEW`，主业务回滚，日志也得留下
+- 批量导入，单条失败跳过：`NESTED`，外层必须 catch
+- 调外部 HTTP：别占着事务连接，放事务外，或 `NOT_SUPPORTED`
+
+几个坑：`REQUIRES_NEW` / `NESTED` 外层不 catch，异常照样把外层打回滚。循环里套 `REQUIRES_NEW` 会占两个连接，容易把连接池打满。`NESTED` 依赖 JDBC Savepoint，MyBatis 的 `DataSourceTransactionManager` 可以。还有，这两个传播写在同类内部方法上，自调用时注解直接无效。
 
 ### 36. `@Transactional` 注解在什么情况下会失效？列举至少 5 种场景。
 
-| # | 场景 | 原因 | 解决 |
-|---|------|------|------|
-| 1 | **同类自调用** | `this.methodB()` 绕过代理 | 拆类 / `AopContext.currentProxy()` |
-| 2 | **方法非 public** | Spring AOP 只拦截 public 方法 | 改为 public |
-| 3 | **方法被 final/static 修饰** | CGLIB 无法重写 final/static 方法 | 去掉 final/static |
-| 4 | **异常被 try-catch 吞掉** | 事务感知不到异常，不会回滚 | catch 后手动 `throw` 或 `setRollbackOnly()` |
-| 5 | **抛出 checked 异常** | 默认只回滚 `RuntimeException` 和 `Error` | `@Transactional(rollbackFor = Exception.class)` |
-| 6 | **数据库引擎不支持事务** | MyISAM 不支持事务 | 用 InnoDB |
-| 7 | **Bean 未被 Spring 管理** | 没加 `@Service` 等注解，不是 Spring Bean | 加上注解 |
-| 8 | **传播行为设错** | `NOT_SUPPORTED` / `NEVER` 本身就不用事务 | 检查 propagation 设置 |
+> 根因就三类：调用没经过代理、代理拦不到这个方法、事务开了但异常没触发回滚。
 
-> 面试说前 5 个就够了，第 5 个顺带提一嘴 `rollbackFor = Exception.class` 是最佳实践。
+| 场景 | 现象 | 原因 |
+|------|------|------|
+| 同类 `this.xxx()` | 注解像没加 | 没走代理 |
+| 自己 `new` 出来的对象 | 注解不生效 | 不是容器 Bean |
+| 方法不是 `public` | 静默不拦 | Spring 事务默认只拦 public |
+| 方法是 `final` | 静默不拦 | CGLIB 重写不了 |
+| 注解只写在接口上 | 实现类不生效 | Boot 默认 CGLIB，不看接口注解 |
+| 异常被 catch 吃掉 | 提交成功 | 代理看不到异常 |
+| 抛受检异常，没写 `rollbackFor` | 不回滚 | 默认只回滚 `RuntimeException` 和 `Error` |
+| `@Async` 或新线程 | 内层不在外层事务里 | 事务绑在 `ThreadLocal` |
+
+类是 `final` 时通常不是静默失效，CGLIB 创建代理会直接启动失败。
+
+我写事务默认加 `rollbackFor = Exception.class`。Boot 里不要答「忘了 `@EnableTransactionManagement`」，引入 jdbc / mybatis 会自动开。存储引擎如果是 MyISAM，注解开了也不会回滚。
+
 ### 37. 自调用导致事务失效怎么解决？除了把方法拆到另一个类还有别的办法吗？
 
-> 原理同第 33 题：`this.methodB()` 绕过代理，事务不生效。核心就是拿到代理对象来调用。
+> 能拆类就拆类。只是事务、又不想拆类，我用 `TransactionTemplate`，不跟代理较劲。
 
-**三种解决方式：**
-
-**① 注入自身（最常用）**
-
-```java
-@Service
-public class UserService {
-    @Autowired
-    private UserService self;  // 注入自己的代理对象
-
-    public void methodA() {
-        self.methodB();  // 通过代理调用，事务生效
-    }
-
-    @Transactional
-    public void methodB() { ... }
-}
-```
-
-> 注意：不会循环依赖，因为 Spring 三级缓存会先暴露早期引用。但如果构造器里就用会报 NPE。
-
-**② AopContext 获取当前代理**
+| 办法 | 做法 | 怎么看 |
+|------|------|--------|
+| 拆到另一个 Bean | 注入另一个 Service 再调 | 首选，边界清楚 |
+| 自注入 | `@Autowired @Lazy` 注入自己，调 `self.save()` | 能走代理，自己调自己不好读 |
+| `AopContext` | `AopContext.currentProxy()`，要 `exposeProxy = true` | 能用，侵入强 |
+| `getBean` | 从容器拿出自己再调 | 同上，更丑 |
+| `TransactionTemplate` | 代码块里手动开事务 | 事务场景推荐，不依赖代理 |
+| AspectJ 织入 | `mode = AdviceMode.ASPECTJ` | 能拦自调用，项目里很少上 |
 
 ```java
-// 启动类加：
-@EnableAspectJAutoProxy(exposeProxy = true)
-
-// 使用：
-((UserService) AopContext.currentProxy()).methodB();
+transactionTemplate.execute(status -> {
+    orderMapper.insert(order);
+    return null;
+});
 ```
-
-> 优点：不用注入自己，代码侵入小。缺点：依赖 Spring AOP 内部 API，且必须在 Spring 管理的线程内调用。
-
-**③ 拆到另一个类（最干净）**
-
-```java
-@Service
-public class UserService {
-    @Autowired
-    private OrderService orderService;
-
-    public void methodA() {
-        orderService.methodB();  // 天然走代理
-    }
-}
-```
-
-> 优点：没有 hack，符合设计原则。缺点：有时业务上两个方法就是属于同一个类，强行拆不合理。
-
-**面试怎么答**：先说三种方式，然后说"生产中简单场景用 `AopContext`，复杂场景优先拆类"。
 
 ### 41. 声明式事务和编程式事务各有什么优缺点？你一般在什么场景用编程式事务？
 
-**一句话：声明式用注解（`@Transactional`），编程式手动写代码控制。**
+> 常规业务用 `@Transactional`。要在方法中间提交、或者循环里每条独立提交，用 `TransactionTemplate`。
 
-| | 声明式事务 | 编程式事务 |
-|---|---|---|
-| **用法** | `@Transactional` 注解 | `TransactionTemplate` 或 `PlatformTransactionManager` |
-| **原理** | AOP 代理 + `TransactionInterceptor` | 手动调 `getTransaction/commit/rollback` |
-| **优点** | 简洁，业务代码无侵入 | 控制精细，范围可随心所欲 |
-| **缺点** | 粒度只能到方法级；自调用/多线程易失效 | 代码侵入，啰嗦 |
-| **常用度** | 90% 场景用这个 | 少数精细控制场景 |
+| | 声明式 `@Transactional` | 编程式 `TransactionTemplate` |
+|--|-------------------------|------------------------------|
+| 代码 | 注解，方法整段包住 | 只包需要事务的代码块 |
+| 自调用 | 会失效 | 不走代理，不受影响 |
+| 回滚 | 靠异常抛出 | 可以 `setRollbackOnly()`，也能按业务码决定 |
+| 缺点 | 粒度粗，异常规则容易踩坑 | 样板代码多，写乱了难读 |
 
-```java
-// 声明式 —— 一个注解搞定
-@Transactional
-public void createUser(User u) {
-    userMapper.insert(u);
-}
+我 90% 用声明式。编程式只用两类场景：批量导入每条单独提交；调第三方之前，本地状态必须先落库，不能等整个方法结束再提交。
 
-// 编程式 —— TransactionTemplate
-public void createUser(User u) {
-    transactionTemplate.execute(status -> {        // 手动开启事务
-        userMapper.insert(u);
-        logMapper.insert(log);
-        return null;
-    });                                            // 自动 commit / rollback
-}
-```
+---
 
-**什么场景用编程式：**
-
-1. **事务范围要小于方法**：方法里只有中间几步需要事务，前后还有发 MQ、调远程，用声明式会让整个方法都在事务里（长事务）
-2. **批量循环逐条提交**：导入大量数据，每 N 条提交一次，某条失败不影响其他
-3. **多线程 / 异步**：声明式靠 ThreadLocal 绑定 Connection，子线程拿不到
-4. **动态决定回滚**：复杂条件下用 `status.setRollbackOnly()` 更灵活
-
-> **日常 99% 用声明式；只有「事务范围精细控制」或「脱离 AOP 上下文（多线程）」时才上编程式。**
-
-## 六、Spring MVC 核心技术（6 题）
+## 六、Spring MVC 核心技术（5 题）
 
 ### 42. Spring MVC 一次请求的完整处理流程是怎样的？从 DispatcherServlet 开始一步步说清楚。
 
-**核心一句话：请求都进 `DispatcherServlet`，它负责找 Controller、调 Controller、处理结果。**
+> DispatcherServlet 是前端控制器。它不处理业务，只负责找谁处理、调谁、异常交给谁。
 
-```text
-浏览器请求
-   │
-   ▼
-① DispatcherServlet（前端控制器，统一入口）
-   │
-   ├─② HandlerMapping：根据 URL 找到 Handler（Controller 方法）+ 拦截器链
-   │      返回 HandlerExecutionChain
-   │
-   ├─③ HandlerAdapter：真正调用 Controller 方法
-   │      ├─ 拦截器 preHandle()
-   │      ├─ 参数解析 + 数据绑定，执行 Controller
-   │      ├─ 拦截器 postHandle()
-   │      └─ 返回 ModelAndView（@ResponseBody 则直接写 JSON）
-   │
-   ├─④ ViewResolver：解析视图（返回 JSON 的接口跳过这步）
-   │
-   └─⑤ 渲染视图 → 响应浏览器
-        最后执行拦截器 afterCompletion()
-```
+1. 请求先过 Filter（编码、TraceId），再进 `DispatcherServlet.doDispatch()`
+2. `HandlerMapping` 按 URL 找到 Controller 方法，拼出 `HandlerExecutionChain`：方法 + 拦截器
+3. 找不到就 404，不进后面的拦截器
+4. 拦截器 `preHandle`，有一个返回 false 就中断
+5. `HandlerAdapter` 解析参数（`@RequestBody` 用 `HttpMessageConverter`）、做 `@Valid` 校验、反射调用 Controller
+6. 返回值再写成 JSON。返回 `ModelAndView` 才渲染视图，REST 一般没有这一步
+7. `postHandle`，然后 `afterCompletion`，回到 Filter
 
-**三个最关键的组件：**
-
-| 组件 | 作用 |
-|---|---|
-| **HandlerMapping** | URL → Controller 方法的映射（`@RequestMapping`） |
-| **HandlerAdapter** | 真正执行 Controller 方法，处理参数绑定 |
-| **ViewResolver** | 视图名 → 视图对象 |
-
-> **REST 接口特殊点：** `@RestController`/`@ResponseBody` 不走 `ViewResolver`，返回值由 `HttpMessageConverter`（如 `MappingJackson2HttpMessageConverter`）直接序列化成 JSON 写回响应。
+异常从第 5 步抛出：不走正常返回，也不走 `postHandle`。`DispatcherServlet` 交给 `HandlerExceptionResolver`，其中 `ExceptionHandlerExceptionResolver` 找 `@ControllerAdvice`。`afterCompletion` 仍然会走。
 
 ### 43. 拦截器（Interceptor）和过滤器（Filter）的区别是什么？执行顺序是怎样的？
 
+> Filter 是 Servlet 规范，包在 DispatcherServlet 外面；Interceptor 是 Spring MVC 的，包在 Controller 外面。
 
-
-**执行顺序（结合 DispatcherServlet）：**
+| | Filter | Interceptor |
+|--|--------|-------------|
+| 归属 | Servlet | Spring MVC |
+| 位置 | `DispatcherServlet` 之前 | 找到 Handler 之后、Controller 前后 |
+| 能拿到 | request / response | 还能拿到 `HandlerMethod`，方便按注解做鉴权 |
+| 范围 | 所有请求，含静态资源 | 只有映射到 Controller 的请求 |
+| 注册 | `FilterRegistrationBean` | `WebMvcConfigurer.addInterceptors` |
 
 ```text
 请求
-  │
-  ▼
-Filter1.doFilter(前)  ──────────────────────┐  Filter 在最外层（洋葱模型）
-  Filter2.doFilter(前)  ───────────────────┐ │
-    │                                      │ │
-    ▼  DispatcherServlet.doDispatch()      │ │
-    │                                      │ │
-    ├─ Interceptor1.preHandle   (顺序)     │ │  Interceptor 在内部
-    ├─ Interceptor2.preHandle   (顺序)     │ │  包裹 Controller
-    │     ▼  Controller 执行                │ │
-    ├─ Interceptor2.postHandle  (逆序)     │ │
-    ├─ Interceptor1.postHandle  (逆序)     │ │
-    │     ▼  视图渲染                       │ │
-    ├─ Interceptor2.afterCompletion(逆序)  │ │
-    └─ Interceptor1.afterCompletion(逆序)  │ │
-    │                                      │ │
-    ▼  DispatcherServlet 结束              │ │
-  Filter2.doFilter(后)  ──────────────────┘ │
-Filter1.doFilter(后)  ──────────────────────┘
-  │
-  ▼
-响应
+→ Filter1 → Filter2
+→ DispatcherServlet
+→ Interceptor1.preHandle → Interceptor2.preHandle
+→ Controller
+→ Interceptor2.postHandle → Interceptor1.postHandle
+→ Interceptor2.afterCompletion → Interceptor1.afterCompletion
+→ Filter2 → Filter1
 ```
 
-> **重要认知：** Filter **不是 Tomcat 提供的**，而是 **Servlet 规范**定义的接口，Tomcat 只是规范的实现者之一（换 Jetty / Undertow 照样能用）；Interceptor 才是 Spring 自己的。所以 **Filter 属于 Servlet 规范（被容器驱动），Interceptor 属于 Spring（被 DispatcherServlet 驱动）**。
+- 多个 Filter：order 小的先进，返回时反过来
+- 多个拦截器：注册顺序，`preHandle` 正序，`postHandle` / `afterCompletion` 倒序
+- `preHandle` 返回 false：后面的拦截器和 Controller 不走，已经通过的拦截器仍走 `afterCompletion`
+- Controller 抛异常：`postHandle` 不走，`afterCompletion` 走，异常参数能拿到
 
-> **记忆口诀：** Filter 是"保安"（门口，啥都拦，不懂业务）；Interceptor 是"秘书"（进了门，知道你找谁、能不能见）。
+登录校验我放拦截器，因为要看是哪个接口、有没有免登录注解。编码、跨域、TraceId 放 Filter，进不进 Controller 都要做。
 
 ### 44. 如何在 Spring Boot 中做统一的参数校验？`@Valid`、`@Validated`、自定义校验注解怎么用？
 
-**一句话：DTO 字段加 JSR 303 注解，Controller 参数加 `@Valid` 触发校验，失败抛异常由全局处理器统一兜住。**
+> DTO 上加约束注解，接口参数加 `@Validated`，失败统一丢给全局异常，不在每个方法里写 if。
 
-**① 基础用法**
+| | `@Valid` | `@Validated` |
+|--|----------|--------------|
+| 来源 | Jakarta Bean Validation | Spring |
+| 分组 | 不支持 | 支持 `groups` |
+| 我怎么用 | 嵌套对象字段上，触发级联 | Controller 参数上，需要分组时用它 |
 
 ```java
-// DTO：字段上加校验注解
-public class UserDTO {
-    @NotBlank(message = "姓名不能为空")
-    private String name;
+@PostMapping("/orders")
+public Result create(@Validated(Create.class) @RequestBody OrderDTO dto) { }
 
-    @Min(0) @Max(150)
-    private Integer age;
+public class OrderDTO {
+    @NotBlank(groups = Create.class)
+    private String orderNo;
 
-    @Pattern(regexp = "^1[3-9]\\d{9}$", message = "手机号格式错误")
-    private String phone;
+    @Valid
+    private AddressDTO address; // 嵌套对象必须再加 @Valid
+}
+```
+
+自定义注解就三件套：注解、`ConstraintValidator`、打到字段上。
+
+```java
+@Target(ElementType.FIELD)
+@Retention(RetentionPolicy.RUNTIME)
+@Constraint(validatedBy = PhoneValidator.class)
+public @interface Phone {
+    String message() default "手机号格式不对";
+    Class<?>[] groups() default {};
+    Class<? extends Payload>[] payload() default {};
 }
 
 // Controller：参数加 @Valid 触发校验
@@ -344,201 +261,56 @@ public Result save(@RequestBody @Valid UserDTO dto) {
 }
 ```
 
-> 常用注解：`@NotNull` / `@NotEmpty` / `@NotBlank`、`@Min` / `@Max`、`@Size`、`@Email` / `@Pattern`、`@Past` / `@Future`
 
-**② `@Valid` vs `@Validated` 区别（核心考点）**
+### 45. 全局异常处理怎么实现？
 
-| | `@Valid` | `@Validated` |
-|---|---|---|
-| 来源 | JSR 303 标准 | Spring 提供 |
-| **分组校验** | ❌ 不支持 | ✅ **支持** |
-| 嵌套校验 | ✅（标在字段上） | ✅ |
-| 标在类上 | ❌ | ✅ |
-
-> **最大区别：`@Validated` 支持分组校验**。同一个 DTO 新增和修改校验规则不同时用分组。
-
-```java
-public interface Add {}
-public interface Update {}
-
-public class UserDTO {
-    @Null(groups = Add.class)        // 新增时 id 必须为空
-    @NotNull(groups = Update.class)  // 修改时 id 必须有
-    private Long id;
-
-    @NotBlank(groups = {Add.class, Update.class})
-    private String name;
-}
-
-@PostMapping("/add")
-public Result add(@RequestBody @Validated(Add.class) UserDTO dto) {}
-
-@PostMapping("/update")
-public Result update(@RequestBody @Validated(Update.class) UserDTO dto) {}
-```
-
-**③ 自定义校验注解（两步）**
-
-> 场景：校验状态值只能是 0/1/2，内置注解搞不定。
-
-```java
-// ① 自定义注解
-@Target({ElementType.FIELD})
-@Retention(RetentionPolicy.RUNTIME)
-@Constraint(validatedBy = EnumValidator.class)   // 绑定校验器
-public @interface IsEnum {
-    String message() default "值不在允许范围内";
-    Class<?>[] groups() default {};
-    Class<? extends Payload>[] payload() default {};
-    int[] values();   // 允许的值
-}
-
-// ② 实现校验器
-public class EnumValidator implements ConstraintValidator<IsEnum, Integer> {
-    private int[] allowed;
-    public void initialize(IsEnum anno) { allowed = anno.values(); }
-    public boolean isValid(Integer value, ConstraintValidatorContext ctx) {
-        if (value == null) return true;            // 非空交给 @NotNull
-        for (int v : allowed) if (v == value) return true;
-        return false;
-    }
-}
-
-// ③ 使用
-public class OrderDTO {
-    @IsEnum(values = {0, 1, 2}, message = "状态只能是0/1/2")
-    private Integer status;
-}
-```
-
-**④ 校验失败统一处理（配合全局异常处理器）**
-
-| 参数位置 | 失败抛的异常 |
-|---|---|
-| `@RequestBody` 对象 | `MethodArgumentNotValidException` |
-| `@RequestParam` / 表单 | `ConstraintViolationException` |
-
-```java
-@ExceptionHandler(MethodArgumentNotValidException.class)
-public Result handleValid(MethodArgumentNotValidException e) {
-    String msg = e.getBindingResult().getFieldErrors().stream()
-            .map(f -> f.getField() + ": " + f.getDefaultMessage())
-            .collect(Collectors.joining("; "));
-    return Result.fail(msg);
-}
-```
-
-> **面试一句话总结：** 注解校验（`@Valid`）→ 分组校验（`@Validated`）→ 搞不定的自定义注解（`@Constraint` + `ConstraintValidator`）→ 失败异常交给 `@RestControllerAdvice` 统一处理。
->
-> **分层校验原则（进阶）：** 格式校验（非空、长度、格式）用注解 `@Valid` / `@Validated`；业务校验（余额够不够、状态允不允许）用 `Assert` 或业务方法。**别把业务规则硬塞进 Bean Validation 注解**——`@NotNull` 只管非空，业务逻辑不是它该干的。
-
-### 45. 全局异常处理怎么实现？`@ControllerAdvice` + `@ExceptionHandler` 的原理是什么？
-
-**一句话：`@RestControllerAdvice` + `@ExceptionHandler` 把异常处理抽到统一类，Controller 里只管抛异常、不用 try-catch。**
+@RestControllerAdvice     
+@ExceptionHandler
 
 **① 怎么实现**
 
 ```java
-@RestControllerAdvice   // = @ControllerAdvice + @ResponseBody
+@RestControllerAdvice
 public class GlobalExceptionHandler {
 
-    // ① 自定义业务异常
-    @ExceptionHandler(BizException.class)
-    public Result handleBiz(BizException e) {
-        log.warn("业务异常：{}", e.getMessage());
-        return Result.fail(e.getCode(), e.getMessage());
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public Result handleValid(MethodArgumentNotValidException ex) {
+        String msg = ex.getBindingResult().getFieldError().getDefaultMessage();
+        return Result.fail(msg);
     }
 
-    // ② 兜底：所有未捕获异常
     @ExceptionHandler(Exception.class)
-    public Result handleAll(Exception e) {
-        log.error("系统异常", e);
-        return Result.fail("系统异常，请联系管理员");
+    public Result handle(Exception ex) {
+        log.error("未处理异常", ex);
+        return Result.fail("系统繁忙");
     }
 }
 ```
 
-**② 原理（结合第 42 题 DispatcherServlet）**
+原理：Controller 抛出的异常被 `DispatcherServlet` 接住，交给 `HandlerExceptionResolver` 链。`ExceptionHandlerExceptionResolver` 找出 `@ControllerAdvice`，按异常类型匹配最具体的 `@ExceptionHandler`，返回值再走消息转换器。
 
-```text
-Controller 抛异常
-  │
-  ▼
-DispatcherServlet 捕获 → processHandlerException()
-  │
-  ▼
-按顺序遍历 HandlerExceptionResolver 链：
-  ① ExceptionHandlerExceptionResolver   ← @ExceptionHandler 走这里
-  ② ResponseStatusExceptionResolver      ← @ResponseStatus 标记的异常
-  ③ DefaultHandlerExceptionResolver      ← Spring 标准异常（参数绑定等）
-  │
-  ▼
-① 内部：先找「当前 Controller」的 @ExceptionHandler
-        没有 → 再找「全局 @ControllerAdvice」里的 @ExceptionHandler
-        按异常类型最精确匹配（子类优先）
-  │
-  ▼
-反射调用处理方法 → 返回结果写回响应
-```
+`@RestControllerAdvice` = `@ControllerAdvice` + `@ResponseBody`。只用 `@ControllerAdvice` 又不加 `@ResponseBody`，可能去找视图。
 
-> **本质：** 启动时把「异常类型 → 处理方法」注册成 Map，运行时抛异常查这张表，反射调用。
->
-> **关键认知：** `@RestControllerAdvice` 提供的是 Spring MVC 的**异常解析扩展点**（"Advice" 只是借用了 AOP 的术语，**机制不是 AOP**）——它靠 **DispatcherServlet 捕获异常后查表处理**，而不是代理拦截。（验证：给 Service 加 `@ExceptionHandler` 不生效，因为它不经过 DispatcherServlet；若是 AOP 就该生效。）
+匹配规则是子类优先于父类。可以用 `basePackages` 限制生效范围。
 
-**③ 实际项目要捕获的异常（分层兜底）**
-
-| 异常 | 场景 |
-|---|---|
-| `BizException`（自定义） | 业务异常，返回错误信息给前端 |
-| `MethodArgumentNotValidException` | `@RequestBody` 参数校验失败 |
-| `ConstraintViolationException` | `@RequestParam` / 表单校验失败 |
-| `HttpRequestMethodNotSupportedException` | 请求方法不对（GET 调了 POST 接口） |
-| `Exception` | **兜底**，防止异常直接暴露给用户 |
-
-> **顺序很重要：** 子类异常（BizException、校验异常）的 handler 要写在 `Exception` 兜底**之前**，按"从具体到通用"排列，可读性最好。
+拦不到的：Filter 里抛的异常还没进 DispatcherServlet；没映射上的 404 也不走 Controller。这两类在 Filter 里处理，或落到 `/error`。
 
 ### 47. 如何在 Spring Boot 中做接口的幂等性校验？有几种方案？
 
-**一句话：幂等 = 同一个请求执行一次和多次，结果完全一样。**
+> 同一请求来多次，结果和来一次一样。按钮置灰只防手抖，防不了超时重试和回调重放。
 
-#### 我的方案：Redis 锁 + 业务状态校验
+| 方案 | 做法 | 适合 | 不够的地方 |
+|------|------|------|------------|
+| 唯一索引 | 业务单号加唯一约束 | 创建订单，最后一道保险 | 只防重复插入，重复更新要靠状态条件；冲突要转成业务提示，别直接 500 |
+| Token | 进页面发 token 放 Redis，提交时原子消费 | 表单重复提交 | token 丢了要允许重新拿 |
+| 状态机 | `update ... where status = 'UNPAID'`，影响行数是 0 就是重复 | 支付、审核 | 要有明确状态 |
+| 分布式锁 | 锁住单号 | 防并发打到同一行 | 锁释放后还能再提交，不是幂等 |
 
-> 以支付接口为例：先用 Redis 锁挡住**并发**，再校验业务**状态**，双重保险。
+我一般组合用：提交接口用 token 挡重复点击，落库再用唯一索引兜底；支付回调用状态机。
 
-```java
-@Transactional
-public void payOrder(String orderId) {
-    String lockKey = "pay:lock:" + orderId;
-    // ① Redis 锁：防并发（同一订单同时只能一个请求进来）
-    Boolean locked = redisTemplate.opsForValue()
-            .setIfAbsent(lockKey, "1", 30, TimeUnit.SECONDS);
-    if (!locked) {
-        throw new BizException("正在处理，请勿重复提交");
-    }
-    try {
-        // ② 业务状态校验：防重复（已支付的订单不能再付）
-        Order order = orderMapper.selectById(orderId);
-        if (order.getStatus() == OrderStatus.PAID) {
-            throw new BizException("订单已支付");
-        }
-        // ③ 执行支付、更新状态
-        doPay(order);
-        order.setStatus(OrderStatus.PAID);
-        orderMapper.updateById(order);
-    } finally {
-        redisTemplate.delete(lockKey);   // 释放锁
-    }
-}
-```
+Token 有两个必须说清的点：
 
-> **两层各自的作用：**
-> - **Redis 锁**：挡**并发**（同一时刻两个请求同时进来，只放行一个）
-> - **业务状态校验**：挡**重复**（不管什么时候，已支付的订单不能再付）
->
-> 生产建议用 **Redisson** 的分布式锁（自带看门狗续期、可重入），比 `setIfAbsent` 更稳。
+- 消费必须原子，用 `SETNX` 或 Lua，不能先 GET 再 DEL，两个请求会一起通过
+- 先删 token 再做业务。业务失败要决定能不能重试：允许重试就重新发 token，不允许就把结果记下来，下次同一 key 直接返回上次结果
 
----
-
-#### 防重复提交 vs 幂等的区别
-
-> **关键区别：** 防重复提交只在"短时间窗口"内生效，窗口一过还能再提交；幂等是"任何时候"重复都保证结果一致。所以防重复提交防不住"跨时间的重复"，真正兜底还得靠幂等（状态校验 / 唯一索引）。
+> 锁解决的是并发，幂等解决的是重复。最后兜底永远在数据库约束或状态条件上，不在 Redis。
