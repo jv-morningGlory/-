@@ -191,13 +191,13 @@ transactionTemplate.execute(status -> {
 
 ### 43. 拦截器（Interceptor）和过滤器（Filter）的区别是什么？执行顺序是怎样的？
 
-> Filter 是 Servlet 规范，包在 DispatcherServlet 外面；Interceptor 是 Spring MVC 的，包在 Controller 外面。
+Filter 是 Servlet 规范，包在 `DispatcherServlet` 外面。Interceptor 是 Spring MVC 的，在找到 Handler 之后、Controller 前后。过滤器就是 Filter，不是另一套。
 
 | | Filter | Interceptor |
 |--|--------|-------------|
 | 归属 | Servlet | Spring MVC |
 | 位置 | `DispatcherServlet` 之前 | 找到 Handler 之后、Controller 前后 |
-| 能拿到 | request / response | 还能拿到 `HandlerMethod`，方便按注解做鉴权 |
+| 能拿到 | request / response | 还能拿到 `HandlerMethod`，看方法上的注解 |
 | 范围 | 所有请求，含静态资源 | 只有映射到 Controller 的请求 |
 | 注册 | `FilterRegistrationBean` | `WebMvcConfigurer.addInterceptors` |
 
@@ -215,9 +215,13 @@ transactionTemplate.execute(status -> {
 - 多个 Filter：order 小的先进，返回时反过来
 - 多个拦截器：注册顺序，`preHandle` 正序，`postHandle` / `afterCompletion` 倒序
 - `preHandle` 返回 false：后面的拦截器和 Controller 不走，已经通过的拦截器仍走 `afterCompletion`
-- Controller 抛异常：`postHandle` 不走，`afterCompletion` 走，异常参数能拿到
+- Controller 抛异常：`postHandle` 不走，`afterCompletion` 走
 
-登录校验我放拦截器，因为要看是哪个接口、有没有免登录注解。编码、跨域、TraceId 放 Filter，进不进 Controller 都要做。
+`OncePerRequestFilter` 仍是 Servlet 的 `Filter`，占它注册时的位置，不是第三层。同一次请求被 forward、include 再次派发时，容器会再进过滤器链。它第一次进来在 request 上放 `过滤器名.FILTERED`，第二次看到标记就不再执行 `doFilterInternal`。
+
+两边都能从 request 取查询参数、表单参数、请求头。Interceptor 拿不到已经绑定好的方法参数，`preHandle` 只有 request、response、handler。路径参数是映射时放进 request 属性的，所以拦截器能读到；Filter 还在外面，映射还没做。
+
+要包装 request 交给后面的人，或请求没映射到 Controller 也要处理，只能用 Filter。找不到 Handler 时 `preHandle` 不会调用。要看方法上的注解，或改 `ModelAndView`，只能用 Interceptor。登录校验按 URL 拦用 Filter，按注解拦用 Interceptor。
 
 ### 44. 如何在 Spring Boot 中做统一的参数校验？`@Valid`、`@Validated`、自定义校验注解怎么用？
 
@@ -261,22 +265,17 @@ public Result save(@RequestBody @Valid UserDTO dto) {
 }
 ```
 
-
 ### 45. 全局异常处理怎么实现？
 
-@RestControllerAdvice     
-@ExceptionHandler
-
-**① 怎么实现**
+`@RestControllerAdvice` 加 `@ExceptionHandler`。Controller 抛出的异常由 `DispatcherServlet` 接住，匹配最具体的处理方法，返回值直接写进响应。
 
 ```java
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    public Result handleValid(MethodArgumentNotValidException ex) {
-        String msg = ex.getBindingResult().getFieldError().getDefaultMessage();
-        return Result.fail(msg);
+    @ExceptionHandler(BizException.class)
+    public Result handleBiz(BizException ex) {
+        return Result.fail(ex.getMessage());
     }
 
     @ExceptionHandler(Exception.class)
@@ -287,30 +286,74 @@ public class GlobalExceptionHandler {
 }
 ```
 
-原理：Controller 抛出的异常被 `DispatcherServlet` 接住，交给 `HandlerExceptionResolver` 链。`ExceptionHandlerExceptionResolver` 找出 `@ControllerAdvice`，按异常类型匹配最具体的 `@ExceptionHandler`，返回值再走消息转换器。
+业务异常把提示返回去。未知异常只回「系统繁忙」，堆栈打日志。
 
-`@RestControllerAdvice` = `@ControllerAdvice` + `@ResponseBody`。只用 `@ControllerAdvice` 又不加 `@ResponseBody`，可能去找视图。
+`@RestControllerAdvice` = `@ControllerAdvice` + `@ResponseBody`。只用后者，返回值可能被当成视图名。匹配是子类优先，不是看方法写在前面还是后面。
 
-匹配规则是子类优先于父类。可以用 `basePackages` 限制生效范围。
-
-拦不到的：Filter 里抛的异常还没进 DispatcherServlet；没映射上的 404 也不走 Controller。这两类在 Filter 里处理，或落到 `/error`。
+Filter 里抛的、没映射上的 404，进不了这里。
 
 ### 47. 如何在 Spring Boot 中做接口的幂等性校验？有几种方案？
 
-> 同一请求来多次，结果和来一次一样。按钮置灰只防手抖，防不了超时重试和回调重放。
+同一次业务做多次，结果和做一次一样。
 
-| 方案 | 做法 | 适合 | 不够的地方 |
-|------|------|------|------------|
-| 唯一索引 | 业务单号加唯一约束 | 创建订单，最后一道保险 | 只防重复插入，重复更新要靠状态条件；冲突要转成业务提示，别直接 500 |
-| Token | 进页面发 token 放 Redis，提交时原子消费 | 表单重复提交 | token 丢了要允许重新拿 |
-| 状态机 | `update ... where status = 'UNPAID'`，影响行数是 0 就是重复 | 支付、审核 | 要有明确状态 |
-| 分布式锁 | 锁住单号 | 防并发打到同一行 | 锁释放后还能再提交，不是幂等 |
+先判断三件事：
 
-我一般组合用：提交接口用 token 挡重复点击，落库再用唯一索引兜底；支付回调用状态机。
+1. 要不要做。改昵称这种覆盖写，两次提交同一个值，库里和做一次一样，代码不用再做一套。发事件、写审计才会做两次。
+2. 什么叫同一次。这是业务边界。下单：同一个页面连点是同一次；退出页面再进来，是另一次。
+3. 兜底在数据库，不在锁，不在 Redis。
 
-Token 有两个必须说清的点：
+**下单页连点三次**
 
-- 消费必须原子，用 `SETNX` 或 Lua，不能先 GET 再 DEL，两个请求会一起通过
-- 先删 token 再做业务。业务失败要决定能不能重试：允许重试就重新发 token，不允许就把结果记下来，下次同一 key 直接返回上次结果
+1. 进入确认页时向后端拿一个 token，这个页面上的提交都带这张票。
+2. 请求一到就在 Redis 里 `GETDEL` 这张票。不能等订单成功才失效，否则三次同时到都会看到票还在。
+3. 订单上记下这张票。票已经没了再提交，按票把订单号查出来返回，不能只回失败。
 
-> 锁解决的是并发，幂等解决的是重复。最后兜底永远在数据库约束或状态条件上，不在 Redis。
+**微信把同一笔支付成功推了三次，支付单还是 PAYING**
+
+```sql
+UPDATE payment
+SET status = 'SUCCESS'
+WHERE payment_no = ? AND status = 'PAYING';
+```
+
+改到 1 行，才是第一次，入账和通知只做这一次。改到 0 行，已经处理过，后面不做。给微信仍然返回成功，不然它会一直推。WHERE 里必须带这一笔的支付单号，只写状态会把所有 PAYING 一起改掉。
+
+**开放接口超时，同一个 Idempotency-Key 再打一次，要求两次响应体一样**
+
+1. 请求进来先插入这个 key，唯一索引。
+2. 插入成功才执行业务，做完把响应体写回这行。
+3. 插入冲突就查这行：已经成功，把存下来的响应原样返回；还在处理，不要再执行一次。
+
+**已经有一张 PAYING 的支付单，用户又点了一次去支付**
+
+不是改状态。先查这个订单下面有没有 `PAYING`，有就把那张返回去。
+
+没有才插入支付单。唯一索引在支付单的 `(order_no, pay_seq)` 上，不是订单号加支付单号，也不用另建一张表。两个请求同时都查到没有，第二次插入撞上唯一索引，再把已有的那张查出来返回。上一张已经关掉，才允许下一个 `pay_seq`。
+
+**秒杀消息重复投递，消费者不能建出第二张单**
+
+这是同一条消息又被投了一次，不是积压。订单号在发消息之前生成，放进消息里，重投时这个号不变。消费者不要自己再生成。
+
+订单表对这个号建唯一索引，先插入。插入成功才继续扣库存、改状态。第二次撞上唯一索引，ack 掉，不要再执行。不要用 `userId + goodsId`，那个用户可以再买一次。
+
+**两个实例同时处理同一笔支付回调。同事说加分布式锁就幂等了**
+
+锁一放，回调还能再来。和微信连推三次是同一条：
+
+```sql
+UPDATE payment
+SET status = 'SUCCESS'
+WHERE payment_no = ? AND status = 'PAYING';
+```
+
+两个实例同时跑，只有一个改到 1 行。不用 `FOR UPDATE`，它只让第二个事务等着，提交之后锁就没了。
+
+**退款超时，前端用同一个退款单号又打了一次**
+
+退款表对 `refund_no` 建唯一索引，先插入，插入成功才调渠道。渠道侧的商户退款单号也用这同一个号。插入冲突就把这张退款单查出来返回，不要再调渠道。
+
+不能靠支付单从 `SUCCESS` 改成 `REFUNDED`。部分退款时支付单一直是 `SUCCESS`。全额也有窗口：渠道已经退了，本地状态还没改完，第二次看到的仍是 `SUCCESS`，又会再退一笔。
+
+**改昵称，超时后再提交，两次是同一个新昵称**
+
+业务本身就是幂等的，不用再做。
