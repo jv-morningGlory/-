@@ -160,38 +160,45 @@ transactionTemplate.execute(status -> {
 
 ### 41. 声明式事务和编程式事务各有什么优缺点？你一般在什么场景用编程式事务？
 
-> 常规业务用 `@Transactional`。要在方法中间提交、或者循环里每条独立提交，用 `TransactionTemplate`。
+> 常规业务用 `@Transactional`。要在方法中间提交，或循环里每条独立提交，用 `TransactionTemplate`。
 
 | | 声明式 `@Transactional` | 编程式 `TransactionTemplate` |
 |--|-------------------------|------------------------------|
 | 代码 | 注解，方法整段包住 | 只包需要事务的代码块 |
 | 自调用 | 会失效 | 不走代理，不受影响 |
-| 回滚 | 靠异常抛出 | 可以 `setRollbackOnly()`，也能按业务码决定 |
-| 缺点 | 粒度粗，异常规则容易踩坑 | 样板代码多，写乱了难读 |
+| 回滚 | 抛出的异常，默认只认运行时异常 | 抛 `RuntimeException` 回滚；正常返回就提交 |
+| 缺点 | 粒度粗，异常规则容易踩坑 | 事务和业务写在一起，回调嵌深了难读 |
 
-我 90% 用声明式。编程式只用两类场景：批量导入每条单独提交；调第三方之前，本地状态必须先落库，不能等整个方法结束再提交。
+编程式有两种写法，最后都走 `PlatformTransactionManager`。业务用 `TransactionTemplate`，`execute` 负责开启、提交、回滚。直接拿管理器自己 `getTransaction` / `commit` / `rollback`，控制更细，样板多，也容易漏提交。Spring 建议业务代码用模板。
+
+回调抛 `RuntimeException`，回滚再抛出。正常 return 就提交，返回失败码也提交。要按业务结果回滚，调 `status.setRollbackOnly()`，只是打标记，等 `execute` 结束才回滚。回调里把异常 catch 住，不抛、也不打标记，一样提交。
+
+```java
+transactionTemplate.execute(status -> {
+    orderMapper.insert(order);
+    if (!ok) {
+        status.setRollbackOnly();
+    }
+    return null;
+});
+```
+
+传播、隔离、超时配在模板上。一个 Bean 一种配置，不要在共享实例上临时改。
+
+我 90% 用声明式。编程式只用两类：
+
+- 批量导入，每条单独提交。模板默认 `REQUIRED`，外层已经有事务时会加入，不会每条提交，要设 `REQUIRES_NEW`。这和 `NESTED` 不同：`NESTED` 是保存点，外层回滚，已处理的行也没了；`REQUIRES_NEW` 是真提交，撤不回。
+- 调第三方之前，本地状态先落库。连接别占着等 HTTP，也不能等整个方法结束再提交。
 
 ---
 
-## 六、Spring MVC 核心技术（5 题）
+## 六、Spring MVC 核心技术（3 题）
 
-### 42. Spring MVC 一次请求的完整处理流程是怎样的？从 DispatcherServlet 开始一步步说清楚。
+### 42. Spring MVC 一次请求怎么走？Filter 和 Interceptor 有什么区别，执行顺序是怎样的？
 
 > DispatcherServlet 是前端控制器。它不处理业务，只负责找谁处理、调谁、异常交给谁。
 
-1. 请求先过 Filter（编码、TraceId），再进 `DispatcherServlet.doDispatch()`
-2. `HandlerMapping` 按 URL 找到 Controller 方法，拼出 `HandlerExecutionChain`：方法 + 拦截器
-3. 找不到就 404，不进后面的拦截器
-4. 拦截器 `preHandle`，有一个返回 false 就中断
-5. `HandlerAdapter` 解析参数（`@RequestBody` 用 `HttpMessageConverter`）、做 `@Valid` 校验、反射调用 Controller
-6. 返回值再写成 JSON。返回 `ModelAndView` 才渲染视图，REST 一般没有这一步
-7. `postHandle`，然后 `afterCompletion`，回到 Filter
-
-异常从第 5 步抛出：不走正常返回，也不走 `postHandle`。`DispatcherServlet` 交给 `HandlerExceptionResolver`，其中 `ExceptionHandlerExceptionResolver` 找 `@ControllerAdvice`。`afterCompletion` 仍然会走。
-
-### 43. 拦截器（Interceptor）和过滤器（Filter）的区别是什么？执行顺序是怎样的？
-
-Filter 是 Servlet 规范，包在 `DispatcherServlet` 外面。Interceptor 是 Spring MVC 的，在找到 Handler 之后、Controller 前后。过滤器就是 Filter，不是另一套。
+Filter 是 Servlet 规范，包在 `DispatcherServlet` 外面。Interceptor 是 Spring MVC 的，在找到 Handler 之后、Controller 前后。
 
 | | Filter | Interceptor |
 |--|--------|-------------|
@@ -199,7 +206,6 @@ Filter 是 Servlet 规范，包在 `DispatcherServlet` 外面。Interceptor 是 
 | 位置 | `DispatcherServlet` 之前 | 找到 Handler 之后、Controller 前后 |
 | 能拿到 | request / response | 还能拿到 `HandlerMethod`，看方法上的注解 |
 | 范围 | 所有请求，含静态资源 | 只有映射到 Controller 的请求 |
-| 注册 | `FilterRegistrationBean` | `WebMvcConfigurer.addInterceptors` |
 
 ```text
 请求
@@ -212,58 +218,16 @@ Filter 是 Servlet 规范，包在 `DispatcherServlet` 外面。Interceptor 是 
 → Filter2 → Filter1
 ```
 
-- 多个 Filter：order 小的先进，返回时反过来
-- 多个拦截器：注册顺序，`preHandle` 正序，`postHandle` / `afterCompletion` 倒序
-- `preHandle` 返回 false：后面的拦截器和 Controller 不走，已经通过的拦截器仍走 `afterCompletion`
-- Controller 抛异常：`postHandle` 不走，`afterCompletion` 走
+Filter 按 order 小的先进，返回时倒序。拦截器按注册顺序，`preHandle` 正序，`postHandle` / `afterCompletion` 倒序。
 
-`OncePerRequestFilter` 仍是 Servlet 的 `Filter`，占它注册时的位置，不是第三层。同一次请求被 forward、include 再次派发时，容器会再进过滤器链。它第一次进来在 request 上放 `过滤器名.FILTERED`，第二次看到标记就不再执行 `doFilterInternal`。
+进了 `DispatcherServlet.doDispatch()` 之后：
 
-两边都能从 request 取查询参数、表单参数、请求头。Interceptor 拿不到已经绑定好的方法参数，`preHandle` 只有 request、response、handler。路径参数是映射时放进 request 属性的，所以拦截器能读到；Filter 还在外面，映射还没做。
+1. `HandlerMapping` 按 URL 找到 Controller 方法，拼出 `HandlerExecutionChain`：方法 + 拦截器。找不到就 404，不进后面的拦截器
+2. `preHandle` 有一个返回 false 就中断，后面的拦截器和 Controller 不走
+3. `HandlerAdapter` 解析参数（`@RequestBody` 用 `HttpMessageConverter`）、做 `@Valid` 校验、反射调用 Controller
+4. 返回值再写成 JSON。返回 `ModelAndView` 才渲染视图，REST 一般没有这一步
 
-要包装 request 交给后面的人，或请求没映射到 Controller 也要处理，只能用 Filter。找不到 Handler 时 `preHandle` 不会调用。要看方法上的注解，或改 `ModelAndView`，只能用 Interceptor。登录校验按 URL 拦用 Filter，按注解拦用 Interceptor。
-
-### 44. 如何在 Spring Boot 中做统一的参数校验？`@Valid`、`@Validated`、自定义校验注解怎么用？
-
-> DTO 上加约束注解，接口参数加 `@Validated`，失败统一丢给全局异常，不在每个方法里写 if。
-
-| | `@Valid` | `@Validated` |
-|--|----------|--------------|
-| 来源 | Jakarta Bean Validation | Spring |
-| 分组 | 不支持 | 支持 `groups` |
-| 我怎么用 | 嵌套对象字段上，触发级联 | Controller 参数上，需要分组时用它 |
-
-```java
-@PostMapping("/orders")
-public Result create(@Validated(Create.class) @RequestBody OrderDTO dto) { }
-
-public class OrderDTO {
-    @NotBlank(groups = Create.class)
-    private String orderNo;
-
-    @Valid
-    private AddressDTO address; // 嵌套对象必须再加 @Valid
-}
-```
-
-自定义注解就三件套：注解、`ConstraintValidator`、打到字段上。
-
-```java
-@Target(ElementType.FIELD)
-@Retention(RetentionPolicy.RUNTIME)
-@Constraint(validatedBy = PhoneValidator.class)
-public @interface Phone {
-    String message() default "手机号格式不对";
-    Class<?>[] groups() default {};
-    Class<? extends Payload>[] payload() default {};
-}
-
-// Controller：参数加 @Valid 触发校验
-@PostMapping("/save")
-public Result save(@RequestBody @Valid UserDTO dto) {
-    return Result.ok();
-}
-```
+异常从第 3 步抛出：不走正常返回，也不走 `postHandle`。`DispatcherServlet` 交给 `HandlerExceptionResolver`，其中 `ExceptionHandlerExceptionResolver` 找 `@ControllerAdvice`。`afterCompletion` 仍然会走。
 
 ### 45. 全局异常处理怎么实现？
 
