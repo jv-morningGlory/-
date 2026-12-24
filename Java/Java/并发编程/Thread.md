@@ -1,86 +1,64 @@
-# Java 线程状态（Thread.State）
+# Java 线程状态（`Thread.State`）
 
----
+## 1. 六种状态总览
 
-## 一、6 种状态总览
+| 状态 | 含义 | 常见场景 |
+| --- | --- | --- |
+| `NEW` | 已创建，尚未启动 | 创建 `Thread` 后、调用 `start()` 前 |
+| `RUNNABLE` | 正在执行或可被调度执行 | 调用 `start()` 后参与调度 |
+| `BLOCKED` | 等待获取监视器锁 | 进入 `synchronized` 时锁被占用 |
+| `WAITING` | 无超时地等待其他线程的动作 | `wait()`、`join()`、`LockSupport.park()` |
+| `TIMED_WAITING` | 带超时地等待 | `sleep(ms)`、`wait(ms)`（`ms > 0`） |
+| `TERMINATED` | 线程已结束 | `run()` 执行完毕或因未捕获异常退出 |
 
-| 状态 | 含义 | 触发方式 |
-|------|------|----------|
-| **new** | 已创建未启动 | `new Thread()` 后，未调 `start()` |
-| **runnable** | 可运行（含就绪 + 运行中） | 调 `start()` 后进入 |
-| **blocked** | 阻塞，等 monitor 锁 | 等 `synchronized` 锁，进 ObjectMonitor 的 _EntryList |
-| **waiting** | 无限期等待 | `wait()` / `join()` / `LockSupport.park()` |
-| **timed_waiting** | 限期等待 | `sleep(ms)` / `wait(ms)` / `join(ms)` |
-| **terminated** | 终止 | `run()` 执行完或异常退出 |
+## 2. `WAITING` 与 `BLOCKED`
 
----
+| 对比项 | `WAITING` | `BLOCKED` |
+| --- | --- | --- |
+| 在等什么 | 通知、目标线程结束或其他唤醒条件 | 获取 `synchronized` 使用的监视器锁 |
+| 典型场景 | 调用 `obj.wait()` 后等待通知 | 尝试进入 `synchronized (obj)` 时，`obj` 的锁被占用 |
 
-## 二、WAITING vs BLOCKED
+> **`wait()` 被通知后**，线程必须重新取得同一对象的监视器锁，才能从 `wait()` 返回。等待重新获取锁时，线程处于 `BLOCKED` 状态。
 
-> **核心区别**：BLOCKED 是"抢锁抢不到，被动等"；WAITING 是"主动挂起，等条件"。一个卡在锁门口，一个不一定跟锁有关。
+## 3. 守护线程与非守护线程
 
-### 1. 本质对比
+守护线程通常在后台为应用提供服务。两者的区别体现在 **JVM 何时开始关闭**。
 
-| 维度 | BLOCKED | WAITING |
-|---|---|---|
-| 含义 | 等 synchronized 的 monitor 锁 | 主动挂起，等被唤醒 |
-| 触发原因 | 抢锁失败（锁被别人占着） | 调 `wait()` / `join()` / `park()` 等 |
-| 是否持锁 | 否（还没抢到） | `wait()` 释放锁；`join/park` 不涉及锁 |
-| 唤醒方式 | 持锁者释放锁时自动唤醒 | `notify` / `interrupt` / `unpark` |
-| 发生位置 | monitorenter 入口（_EntryList） | 同步块内 `wait()`，或与锁无关 |
+| 线程类型 | 对 JVM 退出的影响 |
+| --- | --- |
+| 守护线程 | 即使仍在运行，也不会阻止 JVM 开始关闭 |
+| 非守护线程（用户线程） | 只要还有已启动的非守护线程存活，JVM 就不会因线程运行完毕而开始关闭 |
 
-### 2. synchronized 场景下的联动（最容易混）
+## 4. 常用方法速查
 
-同一把锁 `obj` 上：
+### 启动与调度
 
-```
-线程A: 进同步块持锁，调 obj.wait()
-       → 释放锁 + 进 _WaitSet                    → 状态 WAITING
+| 方法 | 作用与状态 | 释放监视器锁 |
+| --- | --- | --- |
+| `start()` | 启动新线程，`NEW` → `RUNNABLE` | — |
+| `run()` | 直接调用时由当前线程执行，不会启动新线程 | — |
+| `Thread.yield()` | 提示调度器让出当前处理器，线程保持 `RUNNABLE` | 否 |
+| `Thread.sleep(ms)` | 当前线程休眠，通常为 `TIMED_WAITING` → `RUNNABLE` | 否 |
 
-线程B: 来抢 obj 锁，抢不到 → 进 _EntryList        → 状态 BLOCKED
+### 等待与唤醒
 
-A 被 notify 唤醒:
-       移出 _WaitSet → 重新抢锁                   → 变 BLOCKED
-       抢到锁 → 继续执行                          → 变 RUNNABLE
-```
+| 方法 | 作用与状态 | 释放监视器锁 |
+| --- | --- | --- |
+| `join()` | 等待目标线程结束。目标线程仍存活时，调用者通常进入 `WAITING` | 不释放调用者持有的业务锁 |
+| `obj.wait()` | 等待通知，调用者进入 `WAITING` | 释放 `obj` 的锁 |
+| `obj.wait(ms)` | 带超时地等待通知。`ms > 0` 时，调用者进入 `TIMED_WAITING` | 释放 `obj` 的锁 |
+| `obj.notify()` / `obj.notifyAll()` | 通知一个或全部在 `obj` 上等待的线程。被通知线程须重新获取锁 | 否 |
+| `LockSupport.park()` | 挂起当前线程。若实际发生等待，则进入 `WAITING` | 否 |
+| `LockSupport.unpark(t)` | 使 `t` 的许可可用。若 `t` 正在 `park()` 中等待，则可恢复运行 | — |
 
-> **关键**：`wait()` 被唤醒后不会直接 RUNNABLE，而是先变 **BLOCKED** 去重新抢锁。一个 wait 过的线程可能经历：`RUNNABLE → WAITING → BLOCKED → RUNNABLE`。
+> 调用 `wait()`、`notify()` 或 `notifyAll()` 前，当前线程必须持有对应对象的监视器锁。
 
-### 3. 一句话记忆
+### 中断
 
-- **BLOCKED** = 进不去锁，被动（门外排队）
-- **WAITING** = 主动 `wait()` 等人叫（门内候客），或 `join/park` 等条件
+| 方法 | 作用 |
+| --- | --- |
+| `interrupt()` | 请求中断，具体表现取决于目标线程正在执行的操作 |
+| `isInterrupted()` | 查询目标线程的中断标志，保留标志 |
+| `Thread.interrupted()` | 查询并**清除**当前线程的中断标志 |
 
-> 区分依据是**等待的原因**，不是等的时间长短。抢不到锁永远是 BLOCKED；主动挂起等条件才是 WAITING（带超时的那部分叫 TIMED_WAITING）。
-
----
-
-## 三、守护线程 vs 非守护线程
-
-> **为什么叫"守护"**：守护线程是在后台**为用户线程提供服务**的线程，名字来自希腊神话的 daimon（伴随精灵），Linux 后台服务进程也叫 daemon（httpd、mysqld 末尾的 d）。典型代表 **GC**——默默在后台清理，**服务对象是用户线程**；用户线程都结束了，它就失去存在意义，JVM 直接退。所以"守护"不是说它被保护，恰恰相反——**地位低、是服务者**。
-
-| 维度 | 非守护（用户线程） | 守护线程（Daemon） |
-|---|---|---|
-| 对 JVM 退出 | **会等它结束** | 不等，直接终止 |
-| 代表 | main、业务线程 | GC、编译线程 |
-| 设置 | 默认 | `setDaemon(true)`，**须在 start() 前** |
-
----
-
-## 四、常用方法速查（状态扭转 + 锁）
-
-| 方法 | 作用 | 状态变化 | 释放锁？ |
-|---|---|---|---|
-| `start()` | 启动线程 | NEW → RUNNABLE | — |
-| `run()` | 线程体（直接调不启线程） | 无变化 | — |
-| `yield()` | 让出 CPU 时间片 | RUNNABLE → RUNNABLE | ❌ |
-| `sleep(ms)` | 睡眠指定时间 | → TIMED_WAITING → RUNNABLE | ❌ |
-| `join()` | 等目标线程结束 | 调用者 → WAITING | ❌（不涉及业务锁） |
-| `wait()` | 等待（须在 synchronized 内） | → WAITING | ✅ |
-| `wait(ms)` | 超时等待 | → TIMED_WAITING | ✅ |
-| `notify()/notifyAll()` | 唤醒等待线程 | 被唤醒者 → BLOCKED | ❌（不立即释放） |
-| `interrupt()` | 请求中断 | 不直接改 | — |
-| `isInterrupted()` | 查中断标志（不清除） | — | — |
-| `Thread.interrupted()` | 查中断标志并**清除** | — | — |
-| `LockSupport.park()` | 挂起当前线程 | → WAITING | ❌ |
-| `LockSupport.unpark(t)` | 唤醒指定线程 | → RUNNABLE | — |
+参考：[Thread.State](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.State.html) · [Thread](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html) · [Object](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Object.html) · [LockSupport](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/LockSupport.html)
