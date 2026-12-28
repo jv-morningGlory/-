@@ -1,224 +1,66 @@
 # JVM 调优实战题
 
-## 实战一：CPU 飙升 + 频繁 Full GC
+## 电子借阅预览超时：并发生成和读取大 PDF 推高堆占用
 
-**场景**
+> 档案项目排障演练。业务流程、方法名和文件处理方式来自现有源码。故障表现和验收标准为演练设定，调优方案待压测验证。
 
-某电商订单服务，大促期间接口响应从 50ms 飙到 3s+，运维告警 CPU 使用率 100%。重启后 10 分钟内再次恶化。JVM 参数：`-Xms2g -Xmx2g -XX:+UseParallelGC`。
+### 1. 先讲清楚业务链路
 
-**排查链路**
+电子借阅审批通过后，系统根据借阅页码和水印配置生成可预览的副本。用户看到的是处理后的文件。项目的 Maven 编译目标为 Java 17，档案模块使用 PDFBox 2.0.26。
 
-```
-第一步：定位高 CPU 进程
-$ top -c                    # 找到 CPU 最高的 Java 进程 PID
+| 环节 | 项目里的实现 |
+| --- | --- |
+| 审批通过 | `ArchiveBorrowBatchInfoServiceImpl` 从已借出的电子借阅记录中提交后台处理任务。 |
+| 文件还没生成 | `ArchiveBorrowBatchInfoController.previewPageInfoPdf(pageInfoId)` 检查 `fileProcessed`。未成功时，调用 `processElectronicBorrowPdf` 即时生成，再检查处理结果。 |
+| 生成借阅副本 | `ArchiveBorrowPdfServiceImpl.processSingleFile` 打开原文流，调用 `BorrowPdfProcessor.processWithWatermarkText` 按授权页码截取并加水印，写入借阅目录，成功后更新 `page_info`。 |
+| 读取借阅副本 | `previewPageInfoPdf` 对已处理文件调用 `readAllBytes()`，用 `ByteArrayResource` 返回给浏览器。 |
 
-第二步：找到高 CPU 线程
-$ top -Hp <pid>             # 查看进程内线程 CPU 排名，记下最高线程 tid
+### 2. 告警后怎么排查
 
-第三步：线程 ID 转 16 进制
-$ printf "%x\n" <tid>       # tid 转 16 进制，如 12345 → 0x3039
+**演练场景**　集中审批了一批扫描档案，审批结束后多位用户同时打开大 PDF。少量预览超时，同实例的档案列表也明显变慢。先对照预览耗时、后台任务数、文件大小、GC 停顿和数据库耗时。应急时限制大文件生成并发，让已有副本继续提供预览，对暂时无法生成的请求返回处理中或稍后重试。
 
-第四步：看线程在干什么
-$ jstack <pid> | grep -A 30 '0x3039'   # 发现大量线程在执行 GC 相关操作
-                                         # 或发现某个业务线程在死循环
+| 要验证的问题 | 怎么查 | 如何判断 |
+| --- | --- | --- |
+| 慢在哪一步 | 按 `pageInfoId` 记录是否命中已生成文件，以及原文读取、PDF 加工、落盘、预览传输各段耗时。 | 只有首次预览慢，优先看生成链路。已有副本也慢，则单独看整文件读取、网络传输和 GC 停顿。 |
+| GC 有没有影响整个服务 | 对齐同一实例的 GC 日志与预览、列表接口的延迟曲线，比较 GC 后堆占用与空闲时基线。 | 两个接口和长停顿同时抖动，GC 可能放大了延迟。流量下降后堆占用若能回落，优先验证并发分配峰值。 |
+| 大对象由哪里分配 | 在测试或可摘流实例上短时采集 JFR。在 JMC 看对象分配视图，按类型与调用栈筛选 `byte[]`。 | 查是否集中在 PDFBox 加载、`ByteArrayOutputStream` 扩容及复制、控制器 `readAllBytes()` 等路径。 |
+| 同一文件是否被处理多次 | 对比审批后台任务和预览请求日志，按 `pageInfoId` 查生成起止时间是否重叠。 | 确认有重叠后，再把重复生成列为内存和 CPU 开销的来源。 |
 
-第五步：确认 GC 状态
-$ jstat -gc <pid> 1000 10   # 每秒打印 GC 情况
-  S0C    S1C    S0U    S1U      EC       EU        OC         OU       MC     MU
-  0.0    0.0    0.0    0.0   163840.0  163840.0  1638400.0  1638400.0  48640.0 45200.0
-  ↑ 新生代打满、老年代也满了 → 频繁 Full GC
+在有 JDK 工具的实例上，将 `1234` 替换为目标 Java 进程的 PID，并确认 `/diag` 有权限和可用空间。
 
-第六步：dump 堆内存分析
-$ jmap -dump:live,format=b,file=heap.hprof <pid>
-$ jhat heap.hprof          # 或用 MAT / JProfiler 分析
-
-第七步：定位大对象
-# MAT Histogram 排序 → 发现 byte[] 占 1.5GB
-# 追溯引用链 → 原来是大促实时计算缓存，HashMap 缓存了几百万条明细未过期
+```bash
+pid=1234
+jcmd "$pid" VM.flags
+jcmd "$pid" JFR.start name=borrow-pdf settings=profile duration=60s filename=/diag/borrow-pdf.jfr
 ```
 
-| 阶段 | 工具 | 关键发现 |
-|------|------|---------|
-| CPU 定位 | `top` / `top -Hp` | 哪个进程/线程吃 CPU |
-| 线程状态 | `jstack` | 线程在 GC 还是业务循环 |
-| GC 频率 | `jstat -gc` | 老年代持续满 → Full GC 触发 |
-| 对象分布 | `jmap` + MAT | `byte[]` / HashMap 占满老年代 |
+如果流量回落后堆占用仍居高不下，再考虑在摘流实例上采集 Heap Dump，用 MAT 查哪些对象仍然持有大数组。堆转储影响高，默认会触发 Full GC，文件可能含有档案数据，需在受控环境分析。[JDK 17 jcmd 文档](https://docs.oracle.com/en/java/javase/17/docs/specs/man/jcmd.html)
 
-**根因**：实时计算缓存用 `HashMap` 无过期策略，大促流量下条目数暴增 → 老年代打满 → Full GC 频繁 → STW 线程跑满 CPU。
+### 3. 源码里有哪些内存开销
 
-**解决**
+生成副本时，`PDDocument.load(srcPdf)` 要支持 PDF 的随机读取。成品又通过 `doc.save(out)` 写入 `ByteArrayOutputStream`，随后 `out.toByteArray()` 复制出一份供写盘使用的完整数组。预览入口把已落盘的成品再次读成一个完整数组，响应发送期间可能一直持有它。[PDFBox 2.x 内存使用说明](https://pdfbox.apache.org/2.0/faq.html)
 
-```java
-// 改前：无界缓存
-static Map<Long, Detail> cache = new HashMap<>();
+以 **40 MiB 的处理后 PDF** 为例，每个正在发送的预览响应至少持有一份约 40 MiB 的文件数组。10 个响应重叠时，仅响应数据就可能占用约 **400 MiB**，还要加上并发生成时 PDFBox 的工作内存和输出缓冲。这个估算可用 JFR 分配栈和并发数核对；只看到很多 `byte[]`，还无法判定有内存泄漏。
 
-// 改后：Guava Cache，自动过期 + 最大条数限制
-static Cache<Long, Detail> cache = CacheBuilder.newBuilder()
-    .maximumSize(10000)
-    .expireAfterWrite(5, TimeUnit.MINUTES)
-    .build();
+### 4. 怎么改，改完看什么
+
+| 调优项 | 方案 | 要验证的行为 |
+| --- | --- | --- |
+| 预览流式返回 | 对已生成的本地副本使用文件资源（如 `FileSystemResource`），由 Spring 在写响应时读取文件。 | 慢客户端不会让整个文件常驻堆。原有的访问校验、内容类型和浏览器预览行为正常。 |
+| 生成直接写输出流 | 给 `BorrowPdfProcessor` 增加接受 `OutputStream` 的处理入口。先写借阅目录下的临时文件，保存并关闭后再移到成品路径，最后更新 `fileProcessed`。 | 移除生成端的整份输出数组。中断或失败后清理临时文件，只有完整写入的副本才可预览。 |
+| 控制 PDFBox 缓冲 | 单独对大文件试验 `PDDocument.load(in, MemoryUsageSetting.setupMixed(...))`，把超过内存预算的部分写到可控的临时目录。 | 按并发数统计临时盘空间和 I/O。PDFBox 的缓冲预算只覆盖其管理的缓存，单任务总内存仍要实测。 |
+| 限制并发和重复生成 | 审批后台和首次预览共享生成并发上限。按 `pageInfoId` 原子认领生成任务，多实例按共享状态协调。失败时释放认领，让任务可重试。 | 同一文件并发预览只触发一次生成。达到上限时等待或提示处理中，保持原有授权和水印要求。 |
+
+**先固定 G1 和现有堆上限做对照压测。** 优先看改造后每次处理的分配量、并发时峰值堆占用和 GC 暂停。如果堆空间仍不足，再依据压力测试、实例内存上限和本机内存用量评估 `-Xmx`。GC 日志可用下面的滚动配置，投产前确认日志目录可写。[JDK 17 java 命令文档](https://docs.oracle.com/en/java/javase/17/docs/specs/man/java.html)
+
+```text
+-Xlog:gc*,safepoint:file=/logs/gc.log:time,uptime,level,tags:filecount=5,filesize=20M
 ```
 
-同时扩大堆：`-Xms4g -Xmx4g -XX:+UseG1GC`（G1 在大堆下停顿更可控）。
+### 5. 怎么验收
 
----
+- **分开测三种流量。** 已生成副本的并发预览、未生成副本的首次预览、审批生成与首次预览同时发生。改造前后用相同的扫描 PDF、页码范围、并发数和堆上限。
+- **性能指标。** 记录预览 P95/P99、档案列表 P99、每秒大数组分配量、峰值堆占用、GC 暂停、后台完成耗时和临时盘峰值。分别统计成功预览和返回「处理中」的数量，避免用更多暂缓请求换出更好的延迟数据。
+- **业务正确性。** 核对选页和水印内容，验证重复点击、生成中断重试、借阅过期及无权限访问。成品只能包含授权页面，处理失败应按原有行为报错或重试。
 
-## 实战二：老年代缓慢增长 → OOM（ThreadLocal 内存泄漏）
-
-**场景**
-
-某 SaaS 后台管理系统，部署到 Tomcat 后运行 3~5 天就自动挂掉。日志报 `java.lang.OutOfMemoryError: Java heap space`。运维重启后又撑几天，反复循环。堆设了 `-Xmx4g`，日常访问量不大。
-
-**排查链路**
-
-```
-第一步：看进程是否还活着
-$ jps -l
-  12345 org.apache.catalina.startup.Bootstrap
-
-第二步：观察 GC 趋势（关键一步！）
-$ jstat -gc <pid> 60000   # 每分钟打印一次，观察 10 分钟
-  时间   S0C    S1C    ...    OC         OU       YGC   YGCT    FGC   FGCT
-  T+0    ...             614400.0   428000.0   1234   45.2     3    1.8
-  T+60   ...             614400.0   432000.0   1235   45.3     3    1.8
-  T+120  ...             614400.0   438000.0   1236   45.4     3    1.8
-  T+180  ...             614400.0   444000.0   1237   45.4     3    1.8
-  ↑ 老年代在持续增长！Minor GC 无法回收 → 对象偷偷晋升到老年代且不被回收
-
-第三步：OOM 时自动 dump（需提前加好参数）
-# -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/tmp/oom.hprof
-
-第四步：MAT 分析 dump
-# 1. Leak Suspects → ThreadLocal → 持有大量 HashMap.Entry
-# 2. dominator tree → 某个 ThreadLocal 的 value 累积了 1.5GB
-# 3. 路径追溯到 Thread → 发现是 Tomcat worker 线程池的线程
-```
-
-| 排查步骤 | 工具 | 观察点 |
-|---------|------|--------|
-| 趋势确认 | `jstat -gc` 持续观察 | OU 是否持续增长（不回落） |
-| 自动 dump | `-XX:+HeapDumpOnOutOfMemoryError` | OOM 瞬间的堆快照 |
-| 泄漏分析 | MAT Leak Suspects | 哪类对象占最大 → 追溯 GC Root 路径 |
-| 定位来源 | 引用链 + 线程名 | 哪个线程/线程池持有泄漏对象 |
-
-**根因**：线程池中使用 `ThreadLocal` 但未调 `remove()`。Tomcat worker 线程被线程池复用，下次请求复用时 ThreadLocal 旧值未被清除。
-
-```java
-// 问题代码
-public class UserContext {
-    private static ThreadLocal<Map<String, Object>> holder = new ThreadLocal<>();
-    
-    public static void set(Map<String, Object> data) {
-        holder.set(data);  // 请求结束没有 remove
-    }
-}
-```
-
-**解决**
-
-```java
-// Filter 中 finally 清理
-@WebFilter("/*")
-public class UserContextFilter implements Filter {
-    @Override
-    public void doFilter(ServletRequest req, ServletResponse resp, FilterChain chain) {
-        try {
-            chain.doFilter(req, resp);
-        } finally {
-            UserContext.clear();  // ThreadLocal.remove()
-        }
-    }
-}
-```
-
----
-
-## 实战三：元空间 OOM（Metaspace 打满）
-
-**场景**
-
-某规则引擎服务，支持运维动态上传 Groovy 脚本实现业务规则热更新。运行一段时间后日志出现 `java.lang.OutOfMemoryError: Metaspace`。堆才用了 60%，但 Metaspace 被打满。
-
-**排查链路**
-
-```
-第一步：看 GC 日志确认问题区域
-$ jstat -gc <pid> 5000
-  S0C    S1C    ...    OC         OU       MC         MU      YGC   FGC
-  0.0    ...      204800.0  120000.0   262144.0  261800.0  234   45
-  ↑ OU 才 60%，但 MU 接近 MC → Metaspace 快满了
-
-第二步：看类加载器数量
-$ jmap -clstats <pid>
-  Index  Super  ClassLoader      Class Count
-  1      null   BootStrap        3271
-  2      1      AppClassLoader   8932
-  3      2      GroovyClassLoader$InnerLoader  521    ← 大量 Groovy 类加载器！
-  4      2      GroovyClassLoader$InnerLoader  487
-  ...    ...    ...              ...
-  Total  428 个 ClassLoader       → 远超正常水平（通常 10~30 个）
-
-第三步：看类的加载/卸载趋势
-$ jstat -class <pid> 5000
-  Loaded   Bytes      Unloaded  Bytes   Time
-  32541    48200.0    0         0.0     34.2    ← Unloaded = 0，类只增不减！
-
-第四步：堆 dump 看谁在引用 ClassLoader
-$ jmap -dump:live,format=b,file=meta.hprof <pid>
-# MAT → GC Roots → 发现 GroovyShell 实例持有 ClassLoader 引用，从未释放
-```
-
-| 排查步骤 | 工具 | 关键指标 |
-|---------|------|---------|
-| 区域定位 | `jstat -gc` | MC/MU 接近上限 |
-| 类加载器 | `jmap -clstats` | ClassLoader 数量异常多 |
-| 类趋势 | `jstat -class` | Loaded 持续涨，Unloaded 不涨 |
-| 引用链 | `jmap` + MAT | 谁阻止了 ClassLoader 被 GC |
-
-**根因**：每次执行脚本都 `new GroovyShell().parse(script)`，每次生成新 ClassLoader 加载新类。Groovy 生成的类无法被卸载 → Metaspace 持续增长。
-
-```java
-// 问题代码
-@Component
-public class RuleExecutor {
-    public Object execute(String groovyScript) {
-        GroovyShell shell = new GroovyShell();  // 每次 new
-        Script script = shell.parse(groovyScript);
-        return script.run();
-    }
-}
-```
-
-**为什么类无法卸载**：`GroovyShell` 内部有自己的 `GroovyClassLoader`，`parse()` 会把类加载到 Metaspace。如果有对象引用该类或其 ClassLoader，GC 就无法卸载这些类。
-
-**解决**
-
-```java
-// 方案一：缓存 GroovyShell，复用 ClassLoader（同一脚本内容用同一实例）
-private static Map<String, GroovyShell> cache = new ConcurrentHashMap<>();
-
-public Object execute(String groovyScript) {
-    GroovyShell shell = cache.computeIfAbsent(
-        groovyScript, k -> new GroovyShell()
-    );
-    return shell.evaluate(groovyScript);
-}
-
-// 方案二：如果脚本频繁变化，主动清理 + 加大 Metaspace
-// -XX:MaxMetaspaceSize=512m
-```
-
----
-
-## 排查工具速查表
-
-| 症状 | 优先工具 | 看什么 |
-|------|---------|--------|
-| CPU 飙高 | `top -Hp` → `jstack` | 线程在 GC？还是业务死循环？ |
-| 响应变慢 | `jstat -gc` | FGC 频率、堆占用趋势 |
-| OOM heap space | `jmap dump` + MAT | Leak Suspects → GC Root 引用链 |
-| OOM Metaspace | `jmap -clstats` | ClassLoader 数量、类加载趋势 |
-| 线程死锁 | `jstack` | `Found 1 deadlock` 输出 |
-| GC 频繁 | `jstat -gc` + GC 日志 | 哪些 Region/分代变化剧烈 |
-
-> **核心思路**：先看趋势（`jstat`）→ 再抓快照（`jmap` / `jstack`）→ 最后分析（MAT / GC 日志）。不要上来就 dump——先观察趋势确认方向。
+**面试复述**　档案系统电子借阅审批后要生成按授权页码截取并加水印的 PDF，首次预览也可能触发生成。源码里生成和预览都会整文件分配数组。我会用 GC 日志对齐接口卡顿，再用 JFR 验证数组分配位置。改造时先做流式输出和并发限制，再用相同的 PDF 和并发量验证内存峰值、GC 暂停以及预览结果。
